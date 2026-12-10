@@ -1,0 +1,72 @@
+package app
+
+import (
+	"context"
+	"log/slog"
+	"net/http"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	appshared "github.com/macielcr7/vms-convert/internal/application/service/shared"
+	"github.com/macielcr7/vms-convert/internal/config"
+)
+
+type fakeComponent struct {
+	started atomic.Bool
+}
+
+func (f *fakeComponent) Name() string {
+	return "fake"
+}
+
+func (f *fakeComponent) Run(ctx context.Context) error {
+	f.started.Store(true)
+	<-ctx.Done()
+	return nil
+}
+
+func TestRun_Shutdown(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	if err := Run(ctx, config.Config{HTTPPort: 18090}); err != nil {
+		t.Fatalf("Run() err=%v", err)
+	}
+}
+
+func TestAppRun_ShutdownWithComponent(t *testing.T) {
+	component := &fakeComponent{}
+
+	app, err := New(
+		config.Config{HTTPPort: 0, ShutdownTimeout: 100 * time.Millisecond},
+		slog.Default(),
+		http.NewServeMux(),
+		[]appshared.RuntimeComponent{component}...,
+	)
+	if err != nil {
+		t.Fatalf("New() err=%v", err)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() {
+		done <- app.Run(ctx)
+	}()
+
+	time.Sleep(50 * time.Millisecond)
+	cancel()
+
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("Run() err=%v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatalf("timeout waiting app shutdown")
+	}
+
+	if !component.started.Load() {
+		t.Fatalf("expected component to start")
+	}
+}
