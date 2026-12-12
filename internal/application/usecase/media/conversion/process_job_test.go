@@ -3,6 +3,8 @@ package conversion
 import (
 	"context"
 	"errors"
+	"fmt"
+	"slices"
 	"testing"
 	"time"
 
@@ -29,6 +31,7 @@ type fakeRepository struct {
 	markConvertingErrs       []error
 	markCompletedInputs      []mediarepo.MarkCompletedInput
 	markCompletedErr         error
+	afterMarkCompleted       func(mediarepo.MarkCompletedInput)
 	markOriginalDeletedInput *mediarepo.MarkOriginalDeletedInput
 	markOriginalDeletedErr   error
 	markFailedInput          *mediarepo.MarkFailedInput
@@ -65,6 +68,9 @@ func (f *fakeRepository) MarkConverting(_ context.Context, input mediarepo.MarkC
 func (f *fakeRepository) MarkCompleted(_ context.Context, input mediarepo.MarkCompletedInput) error {
 	f.callOrder = append(f.callOrder, "mark_completed")
 	f.markCompletedInputs = append(f.markCompletedInputs, input)
+	if f.markCompletedErr == nil && f.afterMarkCompleted != nil {
+		f.afterMarkCompleted(input)
+	}
 	return f.markCompletedErr
 }
 
@@ -81,12 +87,14 @@ func (f *fakeRepository) MarkFailed(_ context.Context, input mediarepo.MarkFaile
 }
 
 type fakeRemuxer struct {
-	input         *mediasvc.RemuxInput
-	inspectPath   string
-	result        conversionresult.Result
-	err           error
-	inspectResult conversionresult.Result
-	inspectErr    error
+	input           *mediasvc.RemuxInput
+	inspectPaths    []string
+	result          conversionresult.Result
+	err             error
+	inspectResult   conversionresult.Result
+	inspectErr      error
+	keepInspectPath bool
+	fileStore       *fakeFileStore
 }
 
 func (f *fakeRemuxer) Remux(_ context.Context, input mediasvc.RemuxInput) (conversionresult.Result, error) {
@@ -95,13 +103,19 @@ func (f *fakeRemuxer) Remux(_ context.Context, input mediasvc.RemuxInput) (conve
 	if result.TargetFilePath != "" {
 		result.TargetFilePath = input.TargetFilePath
 	}
+	if f.err == nil && f.fileStore != nil {
+		if f.fileStore.exists == nil {
+			f.fileStore.exists = make(map[string]bool)
+		}
+		f.fileStore.exists[input.TargetFilePath] = true
+	}
 	return result, f.err
 }
 
 func (f *fakeRemuxer) Inspect(_ context.Context, targetFilePath string) (conversionresult.Result, error) {
-	f.inspectPath = targetFilePath
+	f.inspectPaths = append(f.inspectPaths, targetFilePath)
 	result := f.inspectResult
-	if result.TargetFilePath != "" {
+	if result.TargetFilePath != "" && !f.keepInspectPath {
 		result.TargetFilePath = targetFilePath
 	}
 	return result, f.inspectErr
@@ -109,9 +123,11 @@ func (f *fakeRemuxer) Inspect(_ context.Context, targetFilePath string) (convers
 
 type fakeFileStore struct {
 	exists    map[string]bool
+	existsErr map[string]error
 	checked   []string
 	deleteErr error
 	deleted   []string
+	copied    []string
 }
 
 type fakeAlertRepository struct {
@@ -126,7 +142,7 @@ func (f *fakeAlertRepository) Upsert(_ context.Context, input systemrepo.UpsertA
 
 func (f *fakeFileStore) Exists(_ context.Context, relativePath string) (bool, error) {
 	f.checked = append(f.checked, relativePath)
-	return f.exists[relativePath], nil
+	return f.exists[relativePath], f.existsErr[relativePath]
 }
 
 func (f *fakeFileStore) Delete(_ context.Context, relativePath string) error {
@@ -144,6 +160,7 @@ func (f *fakeFileStore) Copy(_ context.Context, sourcePath, targetPath string) e
 	if f.exists == nil {
 		f.exists = make(map[string]bool)
 	}
+	f.copied = append(f.copied, sourcePath)
 	f.exists[targetPath] = f.exists[sourcePath]
 	return nil
 }
@@ -218,7 +235,7 @@ func TestProcessJobStaleFailureWithSameTimestampDoesNotTouchNewClaim(t *testing.
 	started := time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
 	old := uint64(4)
 	repo := &fakeRepository{records: []mediarepo.Record{{MediaID: job.MediaID, CaptureCompleted: true, SourceFilePath: job.SourceFilePath, ConversionStatus: mediarepo.ConversionStatusConverting, ConversionStartedAt: &started, ConversionGeneration: 5}}}
-	err := (ProcessJob{MediaRepository: repo}).HandleFailure(context.Background(), ProcessJobInput{Job: job, LeaseStartedAt: &started, LeaseGeneration: &old}, errors.New("old worker"))
+	_, err := (ProcessJob{MediaRepository: repo, FileStore: &fakeFileStore{}}).HandleFailure(context.Background(), ProcessJobInput{Job: job, LeaseStartedAt: &started, LeaseGeneration: &old}, errors.New("old worker"))
 	if err != nil || repo.markFailedInput != nil {
 		t.Fatalf("old failure: err=%v mark=%+v", err, repo.markFailedInput)
 	}
@@ -267,11 +284,11 @@ func TestProcessJobExecute_AcknowledgesStaleJobsWithoutAccessingCapture(t *testi
 				TargetFilePath:   job.TargetFilePath,
 				ConversionStatus: status,
 			}}}
-			remuxer := &fakeRemuxer{result: newResult(t)}
 			fileStore := &fakeFileStore{exists: map[string]bool{
 				job.SourceFilePath: true,
 				job.TargetFilePath: true,
 			}}
+			remuxer := &fakeRemuxer{result: newResult(t), fileStore: fileStore}
 			alerts := &fakeAlertRepository{}
 			usecase := ProcessJob{MediaRepository: repo, Remuxer: remuxer, FileStore: fileStore, AlertRepository: alerts}
 			input := ProcessJobInput{Job: job}
@@ -280,11 +297,12 @@ func TestProcessJobExecute_AcknowledgesStaleJobsWithoutAccessingCapture(t *testi
 			if err != nil || output.Outcome != ProcessOutcomeCaptureNotCompleted {
 				t.Fatalf("Execute() = %q, %v; want %q, nil", output.Outcome, err, ProcessOutcomeCaptureNotCompleted)
 			}
-			if err := usecase.HandleFailure(context.Background(), input, errors.New("transient database error")); err != nil {
+			cause := errors.New("transient database error")
+			if _, err := usecase.HandleFailure(context.Background(), input, cause); !errors.Is(err, cause) {
 				t.Fatalf("HandleFailure() err=%v", err)
 			}
 			if len(repo.callOrder) != 0 || len(fileStore.checked) != 0 || len(fileStore.deleted) != 0 ||
-				remuxer.inspectPath != "" || remuxer.input != nil || alerts.input != nil {
+				len(remuxer.inspectPaths) != 0 || remuxer.input != nil || alerts.input != nil {
 				t.Fatal("capture job touched storage, conversion state or alerts before capture completed")
 			}
 
@@ -314,11 +332,12 @@ func TestProcessJobExecute_SkipsCompleted(t *testing.T) {
 		}},
 	}
 	remuxer := &fakeRemuxer{}
+	files := &fakeFileStore{}
 
 	usecase := ProcessJob{
 		MediaRepository: repo,
 		Remuxer:         remuxer,
-		FileStore:       &fakeFileStore{},
+		FileStore:       files,
 		Clock:           fixedClock{now: time.Date(2026, 3, 7, 12, 30, 0, 0, time.UTC)},
 	}
 
@@ -332,32 +351,37 @@ func TestProcessJobExecute_SkipsCompleted(t *testing.T) {
 	if remuxer.input != nil {
 		t.Fatalf("expected remuxer not to run")
 	}
-	if repo.markOriginalDeletedInput != nil {
+	if repo.markOriginalDeletedInput != nil || len(files.checked) != 0 || len(remuxer.inspectPaths) != 0 {
 		t.Fatalf("expected cleanup not to run for already deleted original")
 	}
 }
 
 func TestProcessJobExecute_ResumesCompletedCleanup(t *testing.T) {
 	job := newJob(t)
+	generation := uint64(4)
+	winner := generationTarget(job.TargetFilePath, generation)
+	remuxer := &fakeRemuxer{inspectResult: newResult(t)}
 	repo := &fakeRepository{
 		records: []mediarepo.Record{{
-			MediaType:        job.MediaType,
-			MediaID:          job.MediaID,
-			SourceFilePath:   job.SourceFilePath,
-			TargetFilePath:   job.TargetFilePath,
-			CaptureCompleted: true,
-			ConversionStatus: mediarepo.ConversionStatusCompleted,
+			MediaType:            job.MediaType,
+			MediaID:              job.MediaID,
+			SourceFilePath:       job.SourceFilePath,
+			TargetFilePath:       winner,
+			ConversionGeneration: generation,
+			CaptureCompleted:     true,
+			ConversionStatus:     mediarepo.ConversionStatusCompleted,
 		}},
 	}
 	fileStore := &fakeFileStore{
 		exists: map[string]bool{
 			job.SourceFilePath: true,
+			winner:             true,
 		},
 	}
 
 	output, err := (ProcessJob{
 		MediaRepository: repo,
-		Remuxer:         &fakeRemuxer{},
+		Remuxer:         remuxer,
 		FileStore:       fileStore,
 		Clock:           fixedClock{now: time.Date(2026, 3, 7, 12, 30, 0, 0, time.UTC)},
 	}).Execute(context.Background(), ProcessJobInput{Job: job})
@@ -367,8 +391,11 @@ func TestProcessJobExecute_ResumesCompletedCleanup(t *testing.T) {
 	if output.Outcome != ProcessOutcomeAlreadyCompleted {
 		t.Fatalf("Outcome=%q want=%q", output.Outcome, ProcessOutcomeAlreadyCompleted)
 	}
-	if repo.markOriginalDeletedInput == nil {
-		t.Fatalf("expected original_deleted update")
+	if applied := repo.markOriginalDeletedInput; applied == nil || applied.ExpectedGeneration != generation {
+		t.Fatalf("expected original_deleted update on generation %d, got %+v", generation, applied)
+	}
+	if remuxer.input != nil || !slices.Equal(remuxer.inspectPaths, []string{winner}) {
+		t.Fatalf("expected inspection of the stored winner, got %v, remux=%+v", remuxer.inspectPaths, remuxer.input)
 	}
 	if len(fileStore.deleted) != 1 || fileStore.deleted[0] != job.SourceFilePath {
 		t.Fatalf("unexpected deleted files: %+v", fileStore.deleted)
@@ -390,12 +417,13 @@ func TestProcessJobExecute_Converts(t *testing.T) {
 			ConversionStatus: mediarepo.ConversionStatusPending,
 		}},
 	}
-	remuxer := &fakeRemuxer{result: result}
 	fileStore := &fakeFileStore{
 		exists: map[string]bool{
 			job.SourceFilePath: true,
 		},
 	}
+
+	remuxer := &fakeRemuxer{result: result, fileStore: fileStore}
 
 	usecase := ProcessJob{
 		MediaRepository: repo,
@@ -413,6 +441,9 @@ func TestProcessJobExecute_Converts(t *testing.T) {
 	}
 	if output.Result == nil {
 		t.Fatalf("expected result")
+	}
+	if len(remuxer.inspectPaths) != 0 {
+		t.Fatalf("fresh remux was inspected again: %v", remuxer.inspectPaths)
 	}
 	if len(repo.markConvertingInputs) != 1 {
 		t.Fatalf("markConvertingCalls=%d want=1", len(repo.markConvertingInputs))
@@ -445,7 +476,7 @@ func TestProcessJobExecute_Converts(t *testing.T) {
 
 func TestProcessJobExecute_RemuxFailureMarksFailed(t *testing.T) {
 	job := newJob(t)
-	remuxErr := errors.New("ffmpeg failed")
+	remuxErr := fmt.Errorf("ffmpeg failed: %w", mediasvc.ErrInvalidArtifact)
 	now := time.Date(2026, 3, 7, 12, 45, 0, 0, time.UTC)
 	repo := &fakeRepository{
 		records: []mediarepo.Record{{
@@ -494,7 +525,7 @@ func TestProcessJobExecute_RemuxFailureMarksFailed(t *testing.T) {
 
 func TestProcessJobExecute_RemuxFailureConflictReturnsCurrentCompletedState(t *testing.T) {
 	job := newJob(t)
-	remuxErr := errors.New("ffmpeg failed")
+	remuxErr := fmt.Errorf("ffmpeg failed: %w", mediasvc.ErrInvalidArtifact)
 	now := time.Date(2026, 3, 7, 12, 45, 0, 0, time.UTC)
 	repo := &fakeRepository{
 		records: []mediarepo.Record{
@@ -602,8 +633,15 @@ func TestProcessJobExecute_ReconcilesExistingTarget(t *testing.T) {
 	if len(repo.markCompletedInputs) != 1 {
 		t.Fatalf("expected mark completed input")
 	}
-	if got := repo.markCompletedInputs[0].Result.TargetFilePath; got != generationTarget(job.TargetFilePath, 1) {
+	published := generationTarget(job.TargetFilePath, 1)
+	if got := repo.markCompletedInputs[0].Result.TargetFilePath; got != published {
 		t.Fatalf("legacy output path=%q", got)
+	}
+	if !slices.Equal(remuxer.inspectPaths, []string{job.TargetFilePath, published}) {
+		t.Fatalf("inspected=%v", remuxer.inspectPaths)
+	}
+	if !slices.Equal(fileStore.copied, []string{job.TargetFilePath}) {
+		t.Fatalf("copied=%v", fileStore.copied)
 	}
 }
 
@@ -620,13 +658,14 @@ func TestProcessJobExecute_DeleteSourceFailureReturnsCompletionPending(t *testin
 			ConversionStatus: mediarepo.ConversionStatusPending,
 		}},
 	}
-	remuxer := &fakeRemuxer{result: result}
 	fileStore := &fakeFileStore{
 		exists: map[string]bool{
 			job.SourceFilePath: true,
 		},
 		deleteErr: errors.New("remove failed"),
 	}
+
+	remuxer := &fakeRemuxer{result: result, fileStore: fileStore}
 
 	_, err := (ProcessJob{
 		MediaRepository: repo,
@@ -700,7 +739,7 @@ func TestProcessJobExecute_ReacquiresStaleConvertingLease(t *testing.T) {
 
 	output, err := (ProcessJob{
 		MediaRepository: repo,
-		Remuxer:         &fakeRemuxer{result: result},
+		Remuxer:         &fakeRemuxer{result: result, fileStore: fileStore},
 		FileStore:       fileStore,
 		Clock:           fixedClock{now: time.Date(2026, 3, 7, 12, 0, 0, 0, time.UTC)},
 	}).Execute(context.Background(), ProcessJobInput{Job: job})
@@ -746,7 +785,7 @@ func TestProcessJobExecute_RetriesOwnedLeaseWithoutReacquiring(t *testing.T) {
 
 	output, err := (ProcessJob{
 		MediaRepository: repo,
-		Remuxer:         &fakeRemuxer{result: result},
+		Remuxer:         &fakeRemuxer{result: result, fileStore: fileStore},
 		FileStore:       fileStore,
 		Clock:           fixedClock{now: time.Date(2026, 3, 7, 12, 0, 1, 600_000_000, time.UTC)},
 	}).Execute(context.Background(), ProcessJobInput{
@@ -854,7 +893,7 @@ func TestProcessJobHandleFailure_EmitsAlert(t *testing.T) {
 		AlertRepository: alerts,
 	}
 
-	err := usecase.HandleFailure(context.Background(), ProcessJobInput{Job: job, LeaseGeneration: &generation}, errors.New("database unavailable"))
+	_, err := usecase.HandleFailure(context.Background(), ProcessJobInput{Job: job, LeaseGeneration: &generation}, errors.New("database unavailable"))
 	if err != nil {
 		t.Fatalf("expected nil err, got %v", err)
 	}
@@ -886,7 +925,7 @@ func TestProcessJobHandleFailure_UsesOwnedLeaseCAS(t *testing.T) {
 		}},
 	}
 
-	err := (ProcessJob{MediaRepository: repo}).HandleFailure(context.Background(), ProcessJobInput{
+	_, err := (ProcessJob{MediaRepository: repo, FileStore: &fakeFileStore{}}).HandleFailure(context.Background(), ProcessJobInput{
 		Job:             job,
 		LeaseStartedAt:  &leaseStartedAt,
 		LeaseGeneration: &generation,
@@ -919,8 +958,9 @@ func TestProcessJobHandleFailure_DoesNotDowngradeCompletedState(t *testing.T) {
 		}},
 	}
 
-	err := (ProcessJob{MediaRepository: repo}).HandleFailure(context.Background(), ProcessJobInput{Job: job}, errors.New("cleanup failed"))
-	if err != nil {
+	generation := uint64(0)
+	output, err := (ProcessJob{MediaRepository: repo}).HandleFailure(context.Background(), ProcessJobInput{Job: job, LeaseGeneration: &generation}, errors.New("cleanup failed"))
+	if err != nil || output.Outcome != ProcessOutcomeAlreadyCompleted {
 		t.Fatalf("HandleFailure() err=%v", err)
 	}
 	if repo.markFailedInput != nil {
@@ -944,14 +984,15 @@ func TestProcessJobHandleFailure_SkipsAnotherWorkerFreshLease(t *testing.T) {
 		}},
 	}
 
-	err := (ProcessJob{
+	cause := errors.New("cleanup failed")
+	_, err := (ProcessJob{
 		MediaRepository: repo,
 		Clock:           fixedClock{now: time.Date(2026, 3, 7, 12, 25, 0, 0, time.UTC)},
 	}).HandleFailure(context.Background(), ProcessJobInput{
 		Job:            job,
 		LeaseStartedAt: &otherLease,
-	}, errors.New("cleanup failed"))
-	if err != nil {
+	}, cause)
+	if !errors.Is(err, cause) {
 		t.Fatalf("HandleFailure() err=%v", err)
 	}
 	if repo.markFailedInput != nil {
@@ -986,11 +1027,215 @@ func TestProcessJobHandleFailure_IgnoresConflictAfterConcurrentCompletion(t *tes
 		markFailedErr: mediarepo.ErrConversionStateConflict,
 	}
 
-	err := (ProcessJob{MediaRepository: repo}).HandleFailure(context.Background(), ProcessJobInput{
-		Job:            job,
-		LeaseStartedAt: &leaseStartedAt,
+	generation := uint64(0)
+	output, err := (ProcessJob{MediaRepository: repo}).HandleFailure(context.Background(), ProcessJobInput{
+		Job:             job,
+		LeaseStartedAt:  &leaseStartedAt,
+		LeaseGeneration: &generation,
 	}, errors.New("cleanup failed"))
-	if err != nil {
+	if err != nil || output.Outcome != ProcessOutcomeAlreadyCompleted {
 		t.Fatalf("HandleFailure() err=%v", err)
+	}
+}
+
+func TestProcessJobExecute_PreservesOriginalWhenCompletedArtifactNeedsAttention(t *testing.T) {
+	job := newJob(t)
+	const generation = 4
+	winner := generationTarget(job.TargetFilePath, generation)
+	invalid := fmt.Errorf("no video packets: %w", mediasvc.ErrInvalidArtifact)
+	dependencyErr := errors.New("storage temporarily unavailable")
+	tests := []struct {
+		name            string
+		path            string
+		exists          bool
+		existsErr       error
+		inspectErr      error
+		keepInspectPath bool
+		alertErr        error
+		noAlertRepo     bool
+		alertType       string
+		outcome         ProcessOutcome
+	}{
+		{name: "missing", path: winner, alertType: "MEDIA_MISSING", outcome: ProcessOutcomeRepairRequired},
+		{name: "unset persisted path", alertType: "MEDIA_MISSING", outcome: ProcessOutcomeRepairRequired},
+		{name: "invalid", path: winner, exists: true, inspectErr: invalid, alertType: "STORAGE_WARNING", outcome: ProcessOutcomeRepairRequired},
+		{name: "inspection reported a different path", path: winner, exists: true, keepInspectPath: true, alertType: "STORAGE_WARNING", outcome: ProcessOutcomeRepairRequired},
+		{name: "storage unavailable", path: winner, existsErr: dependencyErr},
+		{name: "inspection interrupted", path: winner, exists: true, inspectErr: context.Canceled},
+		{name: "alert not confirmed", path: winner, alertErr: dependencyErr, alertType: "MEDIA_MISSING"},
+		{name: "alert repository unavailable", path: winner, noAlertRepo: true},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			repo := &fakeRepository{records: []mediarepo.Record{{
+				CaptureCompleted:     true,
+				SourceFilePath:       job.SourceFilePath,
+				TargetFilePath:       test.path,
+				ConversionStatus:     mediarepo.ConversionStatusCompleted,
+				ConversionGeneration: generation,
+			}}}
+			files := &fakeFileStore{
+				exists:    map[string]bool{job.SourceFilePath: true, job.TargetFilePath: true, winner: test.exists},
+				existsErr: map[string]error{winner: test.existsErr},
+			}
+			remuxer := &fakeRemuxer{
+				inspectResult: newResult(t), inspectErr: test.inspectErr, keepInspectPath: test.keepInspectPath,
+			}
+			alerts := &fakeAlertRepository{err: test.alertErr}
+			processor := ProcessJob{MediaRepository: repo, FileStore: files, Remuxer: remuxer}
+			if !test.noAlertRepo {
+				processor.AlertRepository = alerts
+			}
+
+			output, err := processor.Execute(context.Background(), ProcessJobInput{Job: job})
+			if test.outcome == "" {
+				if !errors.Is(err, ErrCompletionFinalizationPending) || output.Outcome != "" {
+					t.Fatalf("transient error=%v outcome=%q", err, output.Outcome)
+				}
+			} else if err != nil || output.Outcome != test.outcome {
+				t.Fatalf("error=%v outcome=%q want=%q", err, output.Outcome, test.outcome)
+			}
+			if len(files.deleted) != 0 || repo.markOriginalDeletedInput != nil || repo.markFailedInput != nil || remuxer.input != nil {
+				t.Fatalf("original=%+v failed=%+v deleted=%v remux=%+v", repo.markOriginalDeletedInput, repo.markFailedInput, files.deleted, remuxer.input)
+			}
+			if test.path == "" && len(files.checked) != 0 {
+				t.Fatalf("unexpected fallback to a different path: %v", files.checked)
+			}
+			if test.alertType != "" {
+				if got := alerts.input; got == nil || got.AlertType != test.alertType || got.ResourceType != "recording" || got.ResourceID != job.MediaID || got.Severity != systemrepo.AlertSeverityHigh {
+					t.Fatalf("alert=%+v want=%s for recording %d", got, test.alertType, job.MediaID)
+				}
+			} else if alerts.input != nil {
+				t.Fatalf("unexpected alert: %+v", alerts.input)
+			}
+		})
+	}
+}
+
+func TestProcessJobExecute_MissingOutputAfterCommitPreservesOriginal(t *testing.T) {
+	job := newJob(t)
+	files := &fakeFileStore{exists: map[string]bool{job.SourceFilePath: true}}
+	repo := &fakeRepository{
+		records: []mediarepo.Record{{
+			CaptureCompleted: true, SourceFilePath: job.SourceFilePath, ConversionStatus: mediarepo.ConversionStatusQueued,
+		}},
+		afterMarkCompleted: func(input mediarepo.MarkCompletedInput) {
+			if !files.exists[input.Result.TargetFilePath] {
+				t.Fatalf("artifact was never present at commit: %q", input.Result.TargetFilePath)
+			}
+			delete(files.exists, input.Result.TargetFilePath)
+		},
+	}
+	alerts := &fakeAlertRepository{}
+	remuxer := &fakeRemuxer{result: newResult(t), fileStore: files}
+	processor := ProcessJob{MediaRepository: repo, FileStore: files, Remuxer: remuxer, AlertRepository: alerts}
+
+	output, err := processor.Execute(context.Background(), ProcessJobInput{Job: job})
+	if err != nil || output.Outcome != ProcessOutcomeRepairRequired || alerts.input == nil || alerts.input.AlertType != "MEDIA_MISSING" {
+		t.Fatalf("outcome=%q err=%v alert=%+v", output.Outcome, err, alerts.input)
+	}
+	if len(remuxer.inspectPaths) != 0 || len(files.deleted) != 0 || repo.markOriginalDeletedInput != nil || !files.exists[job.SourceFilePath] {
+		t.Fatalf("inspect=%v deleted=%v flag=%+v present=%t", remuxer.inspectPaths, files.deleted, repo.markOriginalDeletedInput, files.exists[job.SourceFilePath])
+	}
+}
+
+func TestProcessJobExecute_LostClaimInspectsWinningArtifactBeforeCleaning(t *testing.T) {
+	job := newJob(t)
+	winner := generationTarget(job.TargetFilePath, 10)
+	repo := &fakeRepository{
+		records: []mediarepo.Record{
+			{CaptureCompleted: true, SourceFilePath: job.SourceFilePath, ConversionStatus: mediarepo.ConversionStatusQueued, ConversionGeneration: 8},
+			{CaptureCompleted: true, SourceFilePath: job.SourceFilePath, ConversionStatus: mediarepo.ConversionStatusCompleted, ConversionGeneration: 10, TargetFilePath: winner},
+		},
+		markCompletedErr: mediarepo.ErrConversionStateConflict,
+	}
+	files := &fakeFileStore{exists: map[string]bool{job.SourceFilePath: true, winner: true}}
+	remuxer := &fakeRemuxer{result: newResult(t), fileStore: files, inspectErr: mediasvc.ErrInvalidArtifact}
+	alerts := &fakeAlertRepository{}
+	processor := ProcessJob{MediaRepository: repo, FileStore: files, Remuxer: remuxer, AlertRepository: alerts}
+
+	output, err := processor.Execute(context.Background(), ProcessJobInput{Job: job})
+	if err != nil || output.Outcome != ProcessOutcomeRepairRequired || alerts.input == nil || alerts.input.AlertType != "STORAGE_WARNING" {
+		t.Fatalf("outcome=%q err=%v alert=%+v", output.Outcome, err, alerts.input)
+	}
+	if !slices.Equal(remuxer.inspectPaths, []string{winner}) || repo.markOriginalDeletedInput != nil ||
+		!slices.Equal(files.deleted, []string{generationTarget(job.TargetFilePath, 9)}) || !files.exists[winner] || !files.exists[job.SourceFilePath] {
+		t.Fatalf("inspect=%v original_deleted=%+v deleted=%v", remuxer.inspectPaths, repo.markOriginalDeletedInput, files.deleted)
+	}
+}
+
+func TestProcessJobHandleFailure_RecoversCleanupAfterLostCompletionReply(t *testing.T) {
+	job := newJob(t)
+	target := generationTarget(job.TargetFilePath, 1)
+	commitErr := errors.New("completion reply lost")
+	repo := &fakeRepository{
+		records: []mediarepo.Record{
+			{CaptureCompleted: true, SourceFilePath: job.SourceFilePath, ConversionStatus: mediarepo.ConversionStatusQueued},
+			{CaptureCompleted: true, SourceFilePath: job.SourceFilePath, ConversionStatus: mediarepo.ConversionStatusCompleted, ConversionGeneration: 1, TargetFilePath: target},
+		},
+		markCompletedErr: commitErr,
+	}
+	files := &fakeFileStore{exists: map[string]bool{job.SourceFilePath: true}}
+	remuxer := &fakeRemuxer{result: newResult(t), inspectResult: newResult(t), fileStore: files}
+	processor := ProcessJob{MediaRepository: repo, FileStore: files, Remuxer: remuxer}
+
+	_, err := processor.Execute(context.Background(), ProcessJobInput{Job: job})
+	if !errors.Is(err, commitErr) || LeaseGenerationFromError(err) == nil {
+		t.Fatalf("error=%v lease=%v", err, LeaseGenerationFromError(err))
+	}
+	if len(files.deleted) != 0 || !files.exists[job.SourceFilePath] {
+		t.Fatalf("original was removed before the completion was rechecked: %v", files.deleted)
+	}
+	output, err := processor.HandleFailure(context.Background(), ProcessJobInput{Job: job, LeaseGeneration: LeaseGenerationFromError(err)}, err)
+	if err != nil || output.Outcome != ProcessOutcomeAlreadyCompleted || repo.markFailedInput != nil || repo.markOriginalDeletedInput == nil ||
+		!slices.Equal(files.deleted, []string{job.SourceFilePath}) || !slices.Equal(remuxer.inspectPaths, []string{target}) {
+		t.Fatalf("error=%v failed=%+v original_deleted=%+v deleted=%v", err, repo.markFailedInput, repo.markOriginalDeletedInput, files.deleted)
+	}
+}
+
+func TestProcessJobExecute_InvalidLegacyArtifactIsNotCopied(t *testing.T) {
+	job := newJob(t)
+	repo := &fakeRepository{records: []mediarepo.Record{{
+		CaptureCompleted: true, SourceFilePath: job.SourceFilePath, ConversionStatus: mediarepo.ConversionStatusQueued,
+	}}}
+	files := &fakeFileStore{exists: map[string]bool{job.SourceFilePath: true, job.TargetFilePath: true}}
+	remuxer := &fakeRemuxer{result: newResult(t), fileStore: files, inspectErr: mediasvc.ErrInvalidArtifact}
+	processor := ProcessJob{MediaRepository: repo, FileStore: files, Remuxer: remuxer}
+
+	output, err := processor.Execute(context.Background(), ProcessJobInput{Job: job})
+	published := generationTarget(job.TargetFilePath, 1)
+	if err != nil || output.Outcome != ProcessOutcomeConverted || output.Result == nil || output.Result.TargetFilePath != published {
+		t.Fatalf("outcome=%q result=%+v err=%v", output.Outcome, output.Result, err)
+	}
+	if len(files.copied) != 0 || !slices.Equal(remuxer.inspectPaths, []string{job.TargetFilePath}) || remuxer.input == nil || remuxer.input.TargetFilePath != published {
+		t.Fatalf("copies=%v inspection=%v remux=%+v", files.copied, remuxer.inspectPaths, remuxer.input)
+	}
+}
+
+func TestProcessJobExecute_RetriesTransientLegacyInspectionUnderSameClaim(t *testing.T) {
+	job := newJob(t)
+	repo := &fakeRepository{records: []mediarepo.Record{
+		{CaptureCompleted: true, SourceFilePath: job.SourceFilePath, ConversionStatus: mediarepo.ConversionStatusQueued},
+		{CaptureCompleted: true, SourceFilePath: job.SourceFilePath, ConversionStatus: mediarepo.ConversionStatusConverting, ConversionGeneration: 1},
+	}}
+	files := &fakeFileStore{exists: map[string]bool{job.TargetFilePath: true}}
+	probeErr := errors.New("temporary download error")
+	remuxer := &fakeRemuxer{inspectErr: probeErr, inspectResult: newResult(t)}
+	processor := ProcessJob{MediaRepository: repo, FileStore: files, Remuxer: remuxer}
+
+	_, err := processor.Execute(context.Background(), ProcessJobInput{Job: job})
+	if !errors.Is(err, probeErr) || len(files.copied) != 0 || remuxer.input != nil {
+		t.Fatalf("err=%v copies=%v remux=%+v", err, files.copied, remuxer.input)
+	}
+	generation, startedAt := LeaseGenerationFromError(err), LeaseStartedAtFromError(err)
+	if generation == nil || *generation != 1 || startedAt == nil {
+		t.Fatalf("retry lost lease: generation=%v started=%v", generation, startedAt)
+	}
+
+	remuxer.inspectErr = nil
+	output, err := processor.Execute(context.Background(), ProcessJobInput{Job: job, LeaseGeneration: generation, LeaseStartedAt: startedAt})
+	if err != nil || output.Outcome != ProcessOutcomeConverted || len(repo.markConvertingInputs) != 1 ||
+		remuxer.input != nil || !slices.Equal(files.copied, []string{job.TargetFilePath}) {
+		t.Fatalf("outcome=%q err=%v claims=%v remux=%+v copies=%v", output.Outcome, err, repo.markConvertingInputs, remuxer.input, files.copied)
 	}
 }

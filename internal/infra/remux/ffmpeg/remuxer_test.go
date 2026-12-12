@@ -12,6 +12,11 @@ import (
 	localfs "github.com/macielcr7/vms-convert/internal/infra/filesystem/local"
 )
 
+func validProbeScript(duration string) []byte {
+	return []byte("#!/bin/sh\ncat <<'EOF'\n" +
+		`{"streams":[{"codec_type":"video","nb_read_packets":"1","nb_frames":"1"}],"format":{"format_name":"mov,mp4,m4a,3gp,3g2,mj2","duration":"` + duration + `","tags":{"major_brand":"isom","compatible_brands":"isommp42"}}}` + "\nEOF\n")
+}
+
 func TestRemuxerRemux(t *testing.T) {
 	baseDir := t.TempDir()
 	sourceRel := "recordings/2026/03/07/recording_1.dav"
@@ -29,7 +34,7 @@ func TestRemuxerRemux(t *testing.T) {
 	if err := os.WriteFile(ffmpegScript, []byte("#!/bin/sh\nsrc=\"\"\nout=\"\"\nprev=\"\"\nfor arg in \"$@\"; do\n  if [ \"$prev\" = \"-i\" ]; then src=\"$arg\"; fi\n  prev=\"$arg\"\n  out=\"$arg\"\ndone\ncp \"$src\" \"$out\"\n"), 0o755); err != nil {
 		t.Fatalf("WriteFile(ffmpeg) err=%v", err)
 	}
-	if err := os.WriteFile(ffprobeScript, []byte("#!/bin/sh\necho 12.5\n"), 0o755); err != nil {
+	if err := os.WriteFile(ffprobeScript, validProbeScript("12.5"), 0o755); err != nil {
 		t.Fatalf("WriteFile(ffprobe) err=%v", err)
 	}
 
@@ -81,7 +86,7 @@ func TestRemuxerRemux_PublishesAtomically(t *testing.T) {
 	if err := os.WriteFile(ffmpegScript, []byte(ffmpegBody), 0o755); err != nil {
 		t.Fatalf("WriteFile(ffmpeg) err=%v", err)
 	}
-	if err := os.WriteFile(ffprobeScript, []byte("#!/bin/sh\necho 5.25\n"), 0o755); err != nil {
+	if err := os.WriteFile(ffprobeScript, validProbeScript("5.25"), 0o755); err != nil {
 		t.Fatalf("WriteFile(ffprobe) err=%v", err)
 	}
 
@@ -132,7 +137,7 @@ cp "$src" "$out"
 	if err := os.WriteFile(ffmpegScript, []byte(ffmpegBody), 0o755); err != nil {
 		t.Fatalf("WriteFile(ffmpeg) err=%v", err)
 	}
-	if err := os.WriteFile(ffprobeScript, []byte("#!/bin/sh\necho 12.5\n"), 0o755); err != nil {
+	if err := os.WriteFile(ffprobeScript, validProbeScript("12.5"), 0o755); err != nil {
 		t.Fatalf("WriteFile(ffprobe) err=%v", err)
 	}
 
@@ -157,7 +162,7 @@ func TestRemuxerInspect(t *testing.T) {
 	}
 
 	ffprobeScript := filepath.Join(baseDir, "ffprobe.sh")
-	if err := os.WriteFile(ffprobeScript, []byte("#!/bin/sh\necho 9.75\n"), 0o755); err != nil {
+	if err := os.WriteFile(ffprobeScript, validProbeScript("9.75"), 0o755); err != nil {
 		t.Fatalf("WriteFile(ffprobe) err=%v", err)
 	}
 

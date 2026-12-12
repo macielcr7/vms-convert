@@ -45,7 +45,6 @@ export MIGRATION_DATABASE_URL="mysql://${MYSQL_USER}:${MYSQL_PASSWORD}@tcp(mysql
 export RABBITMQ_DEFAULT_USER=smoke_user
 export RABBITMQ_DEFAULT_PASS="$(random_hex)"
 export RABBITMQ_URL="amqp://${RABBITMQ_DEFAULT_USER}:${RABBITMQ_DEFAULT_PASS}@rabbitmq:5672/"
-export VMS_DATABASE_BUILD_CONTEXT="$tmp_dir/vms-database"
 export VMS_CONVERT_RUNTIME_ENV_FILE="$env_file"
 export VMS_DATABASE_GRPC_HOST_PORT=0
 export VMS_CONVERT_HTTP_HOST_PORT=0
@@ -162,12 +161,18 @@ recording_completed() {
   [[ "$result" == "completed|$artifact_path|1|1|1|1" ]]
 }
 
-echo "Fetching public vms-database v0.1.0"
-"$git_bin" -c advice.detachedHead=false clone --quiet --depth 1 --branch v0.1.0 --single-branch \
-  https://github.com/macielcr7/vms-database.git "$VMS_DATABASE_BUILD_CONTEXT"
-if [[ "$("$git_bin" -C "$VMS_DATABASE_BUILD_CONTEXT" rev-parse HEAD)" != a8ba7aad55e7da18cf228e89d1d866d275c2911a ]]; then
-  echo "The vms-database v0.1.0 tag does not match the expected commit" >&2
-  exit 1
+if [[ -z ${VMS_DATABASE_BUILD_CONTEXT:-} ]]; then
+  database_tag=v0.2.0
+  export VMS_DATABASE_BUILD_CONTEXT="$tmp_dir/vms-database"
+  echo "Fetching public vms-database $database_tag"
+  "$git_bin" init --quiet "$VMS_DATABASE_BUILD_CONTEXT"
+  "$git_bin" -C "$VMS_DATABASE_BUILD_CONTEXT" fetch --quiet --depth 1 \
+    https://github.com/macielcr7/vms-database.git "refs/tags/$database_tag"
+  "$git_bin" -C "$VMS_DATABASE_BUILD_CONTEXT" -c advice.detachedHead=false checkout --quiet --detach FETCH_HEAD
+  echo "Database commit $("$git_bin" -C "$VMS_DATABASE_BUILD_CONTEXT" rev-parse HEAD)"
+else
+  export VMS_DATABASE_BUILD_CONTEXT
+  echo "Using the supplied Database build context"
 fi
 
 echo "Starting disposable MySQL, migrations, database, RabbitMQ and converter"

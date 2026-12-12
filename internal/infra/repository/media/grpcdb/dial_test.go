@@ -13,7 +13,7 @@ import (
 func TestDial_EmptyAddressReturnsWrappedError(t *testing.T) {
 	t.Parallel()
 
-	_, err := Dial(context.Background(), "", 100*time.Millisecond)
+	_, err := Dial(context.Background(), "", 100*time.Millisecond, time.Second)
 	if err == nil {
 		t.Fatalf("expected error")
 	}
@@ -36,7 +36,7 @@ func TestDial_ReturnsClients(t *testing.T) {
 		_ = server.Serve(ln)
 	}()
 
-	result, err := Dial(context.Background(), ln.Addr().String(), time.Second)
+	result, err := Dial(context.Background(), ln.Addr().String(), time.Second, time.Second)
 	if err != nil {
 		t.Fatalf("Dial() err=%v", err)
 	}

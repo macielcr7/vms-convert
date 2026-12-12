@@ -22,6 +22,13 @@ func (f *fakeObjectStore) Download(_ context.Context, relativePath, localPath st
 	return os.WriteFile(localPath, f.downloads[relativePath], 0o644)
 }
 
+func (f *fakeObjectStore) DownloadLimited(ctx context.Context, relativePath, localPath string, maxBytes int64) error {
+	if int64(len(f.downloads[relativePath])) > maxBytes {
+		return mediasvc.ErrSizeLimit
+	}
+	return f.Download(ctx, relativePath, localPath)
+}
+
 func (f *fakeObjectStore) Upload(_ context.Context, relativePath, localPath string) error {
 	content, err := os.ReadFile(localPath)
 	if err != nil {
@@ -41,7 +48,7 @@ func TestS3RemuxerRemux(t *testing.T) {
 	if err := os.WriteFile(ffmpegScript, []byte("#!/bin/sh\nsrc=\"\"\nout=\"\"\nprev=\"\"\nfor arg in \"$@\"; do\n  if [ \"$prev\" = \"-i\" ]; then src=\"$arg\"; fi\n  prev=\"$arg\"\n  out=\"$arg\"\ndone\ncp \"$src\" \"$out\"\n"), 0o755); err != nil {
 		t.Fatalf("WriteFile(ffmpeg) err=%v", err)
 	}
-	if err := os.WriteFile(ffprobeScript, []byte("#!/bin/sh\necho 7.25\n"), 0o755); err != nil {
+	if err := os.WriteFile(ffprobeScript, validProbeScript("7.25"), 0o755); err != nil {
 		t.Fatalf("WriteFile(ffprobe) err=%v", err)
 	}
 
@@ -71,7 +78,7 @@ func TestS3RemuxerRemux(t *testing.T) {
 func TestS3RemuxerInspect(t *testing.T) {
 	workDir := t.TempDir()
 	ffprobeScript := filepath.Join(workDir, "ffprobe.sh")
-	if err := os.WriteFile(ffprobeScript, []byte("#!/bin/sh\necho 4.5\n"), 0o755); err != nil {
+	if err := os.WriteFile(ffprobeScript, validProbeScript("4.5"), 0o755); err != nil {
 		t.Fatalf("WriteFile(ffprobe) err=%v", err)
 	}
 

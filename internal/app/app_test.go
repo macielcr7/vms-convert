@@ -2,6 +2,7 @@ package app
 
 import (
 	"context"
+	"errors"
 	"log/slog"
 	"net/http"
 	"sync/atomic"
@@ -14,6 +15,42 @@ import (
 
 type fakeComponent struct {
 	started atomic.Bool
+}
+
+type blockedComponent struct {
+	started chan struct{}
+	release chan struct{}
+}
+
+func (*blockedComponent) Name() string { return "blocked" }
+
+func (b *blockedComponent) Run(context.Context) error {
+	close(b.started)
+	<-b.release
+	return nil
+}
+
+func TestAppRunBoundsShutdownWhenComponentIsBlocked(t *testing.T) {
+	component := &blockedComponent{started: make(chan struct{}), release: make(chan struct{})}
+	t.Cleanup(func() { close(component.release) })
+	app, err := New(config.Config{ShutdownTimeout: 30 * time.Millisecond}, slog.Default(), http.NewServeMux(), component)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() { done <- app.Run(ctx) }()
+	<-component.started
+	cancel()
+	select {
+	case err := <-done:
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("expected a shutdown timeout, got %v", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("shutdown exceeded its timeout")
+	}
 }
 
 func (f *fakeComponent) Name() string {

@@ -2,10 +2,16 @@ package local
 
 import (
 	"context"
+	"errors"
+	"io"
 	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
+	"syscall"
 	"testing"
+
+	mediasvc "github.com/macielcr7/vms-convert/internal/domain/service/media"
 )
 
 func TestStoreExistsAndDelete(t *testing.T) {
@@ -39,6 +45,24 @@ func TestStoreExistsAndDelete(t *testing.T) {
 	}
 	if exists {
 		t.Fatalf("expected file to be deleted")
+	}
+}
+
+type noSpaceWriter struct{}
+
+func (noSpaceWriter) Write([]byte) (int, error) { return 0, syscall.ENOSPC }
+
+func TestCopyWithContextHandlesCancellationLimitAndENOSPC(t *testing.T) {
+	if _, err := copyWithContext(context.Background(), noSpaceWriter{}, strings.NewReader("abc"), 10); !errors.Is(err, syscall.ENOSPC) {
+		t.Fatalf("ENOSPC: %v", err)
+	}
+	if _, err := copyWithContext(context.Background(), io.Discard, strings.NewReader("abcd"), 3); !errors.Is(err, mediasvc.ErrSizeLimit) {
+		t.Fatalf("size limit: %v", err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, err := copyWithContext(ctx, io.Discard, strings.NewReader("abc"), 10); !errors.Is(err, context.Canceled) {
+		t.Fatalf("cancellation: %v", err)
 	}
 }
 

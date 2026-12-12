@@ -62,7 +62,7 @@ func Run(ctx context.Context, cfg config.Config) error {
 	}
 
 	logger := slog.Default()
-	dbDial, err := mediagrpcdb.Dial(ctx, cfg.DatabaseGRPCAddr, cfg.DatabaseGRPCDialTimeout)
+	dbDial, err := mediagrpcdb.Dial(ctx, cfg.DatabaseGRPCAddr, cfg.DatabaseGRPCDialTimeout, cfg.DatabaseGRPCRPCTimeout)
 	if err != nil {
 		return err
 	}
@@ -86,13 +86,19 @@ func Run(ctx context.Context, cfg config.Config) error {
 		return err
 	}
 	rabbitWorker := rabbitmq.NewWorker(rabbitmq.Config{
-		URL:            cfg.RabbitMQURL,
-		ReconnectDelay: cfg.RabbitMQReconnectDelay,
-		Prefetch:       cfg.RabbitMQPrefetch,
-		RetryMax:       cfg.ConvertRetryMax,
-		RetryDelay:     cfg.ConvertRetryDelay,
-		Processor:      processor,
-		Observer:       metricsRegistry,
+		URL:                 cfg.RabbitMQURL,
+		ReconnectDelay:      cfg.RabbitMQReconnectDelay,
+		DialTimeout:         cfg.RabbitMQDialTimeout,
+		DrainTimeout:        cfg.ShutdownTimeout,
+		JobTimeout:          cfg.ConvertJobTimeout,
+		FinalizationTimeout: cfg.ConvertFinalizationTimeout,
+		Prefetch:            cfg.RabbitMQPrefetch,
+		RetryMax:            cfg.ConvertRetryMax,
+		RetryDelay:          cfg.ConvertRetryDelay,
+		BrokerRetryMax:      cfg.RabbitMQRetryMax,
+		BrokerRetryDelay:    cfg.RabbitMQRetryDelay,
+		Processor:           processor,
+		Observer:            metricsRegistry,
 	}, logger)
 	readiness := appshared.NewReadinessService(
 		cfg.DepsTimeout,
@@ -111,27 +117,38 @@ func Run(ctx context.Context, cfg config.Config) error {
 }
 
 func buildStorageRuntime(ctx context.Context, cfg config.Config) (mediasvc.FileStore, mediasvc.Remuxer, error) {
+	limits := ffmpegremux.Limits{
+		MaxInputBytes:  cfg.MediaMaxInputBytes,
+		MaxOutputBytes: cfg.MediaMaxOutputBytes,
+		MaxJobBytes:    cfg.MediaMaxJobBytes,
+		MaxPodBytes:    cfg.MediaMaxPodBytes,
+	}
 	switch cfg.MediaStorageDriver {
 	case "", "local":
 		resolver := localfs.NewResolver(cfg.MediaBasePath)
-		return localfs.NewStore(resolver), ffmpegremux.NewRemuxer(
+		return localfs.NewStore(resolver, cfg.MediaMaxOutputBytes, cfg.MediaMaxPodBytes), ffmpegremux.NewRemuxer(
 			resolver,
 			cfg.FFmpegBin,
 			cfg.FFprobeBin,
 			cfg.ConvertTimeout,
+			limits,
 		), nil
 	case "s3":
 		store, err := s3store.New(ctx, s3store.Config{
-			Bucket:         cfg.MediaBucket,
-			Prefix:         cfg.MediaPrefix,
-			Region:         cfg.AWSRegion,
-			Endpoint:       cfg.AWSS3Endpoint,
-			ForcePathStyle: cfg.AWSS3PathStyle,
+			Bucket:                 cfg.MediaBucket,
+			Prefix:                 cfg.MediaPrefix,
+			Region:                 cfg.AWSRegion,
+			Endpoint:               cfg.AWSS3Endpoint,
+			ForcePathStyle:         cfg.AWSS3PathStyle,
+			OperationTimeout:       cfg.MediaOperationTimeout,
+			MaxObjectBytes:         cfg.MediaMaxOutputBytes,
+			MultipartPartSizeBytes: cfg.MediaS3MultipartPartSizeBytes,
+			MultipartConcurrency:   cfg.MediaS3MultipartConcurrency,
 		})
 		if err != nil {
 			return nil, nil, err
 		}
-		remuxer, err := ffmpegremux.NewS3Remuxer(store, cfg.MediaWorkDir, cfg.FFmpegBin, cfg.FFprobeBin, cfg.ConvertTimeout)
+		remuxer, err := ffmpegremux.NewS3Remuxer(store, cfg.MediaWorkDir, cfg.FFmpegBin, cfg.FFprobeBin, cfg.ConvertTimeout, limits)
 		if err != nil {
 			return nil, nil, err
 		}
@@ -181,7 +198,16 @@ func (a *App) shutdown(wg *sync.WaitGroup, runErr error) error {
 	defer cancel()
 
 	shutdownErr := a.httpServer.Shutdown(shutdownCtx)
-	wg.Wait()
+	done := make(chan struct{})
+	go func() {
+		wg.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-shutdownCtx.Done():
+		return errors.Join(runErr, fmt.Errorf("drain runtime: %w", shutdownCtx.Err()))
+	}
 
 	if runErr != nil {
 		return runErr

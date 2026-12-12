@@ -5,6 +5,8 @@ import (
 	"errors"
 	"strings"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
 	conversionjob "github.com/macielcr7/vms-convert/internal/domain/entity/media/conversion_job"
 	conversionresult "github.com/macielcr7/vms-convert/internal/domain/entity/media/conversion_result"
@@ -93,7 +95,31 @@ func (s ConversionStatus) IsTerminal() bool {
 	return s == ConversionStatusCompleted || s == ConversionStatusFailed || s == ConversionStatusSkipped
 }
 
-// NormalizeErrorMessage trims a DB-bound error message to a safe representation.
+const (
+	maxErrorMessageBytes  = 8 * 1024
+	errorMessageTruncated = " [message truncated] "
+)
+
+// NormalizeErrorMessage returns a bounded, single-line UTF-8 diagnostic.
 func NormalizeErrorMessage(message string) string {
+	message = strings.TrimSpace(message)
+	if len(message) > maxErrorMessageBytes {
+		keep := (maxErrorMessageBytes - len(errorMessageTruncated)) / 2
+		head, tail := keep, len(message)-keep
+		for head > 0 && !utf8.RuneStart(message[head]) {
+			head--
+		}
+		for tail < len(message) && !utf8.RuneStart(message[tail]) {
+			tail++
+		}
+		message = message[:head] + errorMessageTruncated + message[tail:]
+	}
+	message = strings.ToValidUTF8(message, "?")
+	message = strings.Map(func(r rune) rune {
+		if unicode.IsControl(r) || r == '\u2028' || r == '\u2029' {
+			return ' '
+		}
+		return r
+	}, message)
 	return strings.TrimSpace(message)
 }
