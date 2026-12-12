@@ -6,6 +6,9 @@ import (
 	"fmt"
 	"os/exec"
 	"strings"
+
+	localfs "github.com/macielcr7/vms-convert/internal/infra/filesystem/local"
+	"github.com/macielcr7/vms-convert/internal/infra/metrics/telemetry"
 )
 
 const defaultRawVideoFrameRate = "25"
@@ -27,8 +30,8 @@ type ffprobeSourcePayload struct {
 	} `json:"format"`
 }
 
-func planFFmpegRemuxArgs(ctx context.Context, ffprobeBin, sourcePath, targetPath, sourceFrameRate string) []string {
-	info, err := detectSourceMediaInfo(ctx, ffprobeBin, sourcePath)
+func planFFmpegRemuxArgs(ctx context.Context, ffprobeBin, sourcePath, targetPath, sourceFrameRate string, stages ...*localfs.Stage) []string {
+	info, err := detectSourceMediaInfo(ctx, ffprobeBin, sourcePath, stages...)
 	if err != nil {
 		return defaultFFmpegRemuxArgs(sourcePath, targetPath)
 	}
@@ -49,25 +52,38 @@ func buildFFmpegRemuxArgs(sourcePath, targetPath string, info sourceMediaInfo, s
 	return args
 }
 
-func detectSourceMediaInfo(ctx context.Context, ffprobeBin, sourcePath string) (sourceMediaInfo, error) {
+func detectSourceMediaInfo(ctx context.Context, ffprobeBin, sourcePath string, stages ...*localfs.Stage) (_ sourceMediaInfo, err error) {
+	finish := telemetry.StartStage(ctx, "probe_source")
+	defer func() { finish(err) }()
+
 	command := exec.CommandContext(
 		ctx,
 		ffprobeBin,
 		"-v", "error",
+		"-select_streams", "v:0",
 		"-show_entries", "format=format_name:stream=codec_name,codec_type,avg_frame_rate",
 		"-of", "json",
 		sourcePath,
 	)
-	output, err := command.Output()
-	if err != nil {
-		if exitErr, ok := err.(*exec.ExitError); ok {
-			return sourceMediaInfo{}, fmt.Errorf("ffprobe source: %w: %s", err, strings.TrimSpace(string(exitErr.Stderr)))
-		}
+	if len(stages) > 0 {
+		inheritStageLock(command, stages[0])
+	}
+	var stdout boundedProbeOutput
+	stderr := diagnosticOutput{limit: diagnosticOutputLimit}
+	runErr := runCommand(command, &stdout, &stderr)
+	if err := ctx.Err(); err != nil {
 		return sourceMediaInfo{}, fmt.Errorf("ffprobe source: %w", err)
+	}
+	if stdout.truncated {
+		err := fmt.Errorf("ffprobe source JSON output exceeded %d bytes %s", probeOutputLimit, outputTruncated)
+		return sourceMediaInfo{}, withSubprocessDiagnostic(err, &stderr)
+	}
+	if runErr != nil {
+		return sourceMediaInfo{}, withSubprocessDiagnostic(fmt.Errorf("ffprobe source: %w", runErr), &stderr)
 	}
 
 	var payload ffprobeSourcePayload
-	if err := json.Unmarshal(output, &payload); err != nil {
+	if err := json.Unmarshal(stdout.data, &payload); err != nil {
 		return sourceMediaInfo{}, fmt.Errorf("decode ffprobe source payload: %w", err)
 	}
 

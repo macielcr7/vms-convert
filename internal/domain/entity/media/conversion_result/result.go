@@ -3,6 +3,7 @@ package conversionresult
 import (
 	"errors"
 	"fmt"
+	"math"
 	"path"
 	"strings"
 )
@@ -51,7 +52,7 @@ func (r Result) Validate() error {
 	if r.TargetFileSize == 0 {
 		return ErrInvalidFileSize
 	}
-	if r.DurationSeconds < 0 {
+	if r.DurationSeconds <= 0 || math.IsNaN(r.DurationSeconds) || math.IsInf(r.DurationSeconds, 0) {
 		return ErrInvalidDuration
 	}
 	return nil

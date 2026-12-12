@@ -2,6 +2,7 @@ package conversionresult
 
 import (
 	"errors"
+	"math"
 	"testing"
 )
 
@@ -23,8 +24,10 @@ func TestNew_InvalidFileSize(t *testing.T) {
 }
 
 func TestNew_InvalidDuration(t *testing.T) {
-	_, err := New("recordings/2026/03/07/recording_10.mp4", 1, -1)
-	if !errors.Is(err, ErrInvalidDuration) {
-		t.Fatalf("expected ErrInvalidDuration, got %v", err)
+	for _, duration := range []float64{-1, 0, math.NaN(), math.Inf(1), math.Inf(-1)} {
+		_, err := New("recordings/2026/03/07/recording_10.mp4", 1, duration)
+		if !errors.Is(err, ErrInvalidDuration) {
+			t.Fatalf("duration %v: expected ErrInvalidDuration, got %v", duration, err)
+		}
 	}
 }

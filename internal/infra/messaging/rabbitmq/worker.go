@@ -5,17 +5,14 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
-	"strconv"
 	"sync"
 	"time"
 
-	appshared "github.com/macielcr7/vms-convert/internal/application/service/shared"
-	usecaseconversion "github.com/macielcr7/vms-convert/internal/application/usecase/media/conversion"
-	conversionjob "github.com/macielcr7/vms-convert/internal/domain/entity/media/conversion_job"
 	amqp "github.com/rabbitmq/amqp091-go"
-	"go.opentelemetry.io/otel"
-	"go.opentelemetry.io/otel/attribute"
-	otelcodes "go.opentelemetry.io/otel/codes"
+
+	usecaseconversion "github.com/macielcr7/vms-convert/internal/application/usecase/media/conversion"
+	"github.com/macielcr7/vms-convert/internal/config"
+	conversionjob "github.com/macielcr7/vms-convert/internal/domain/entity/media/conversion_job"
 )
 
 const (
@@ -29,7 +26,7 @@ var defaultRoutingKeys = []string{"convert.recording", "convert.replay"}
 // Processor abstracts the conversion job processor invoked by the consumer.
 type Processor interface {
 	Execute(ctx context.Context, input usecaseconversion.ProcessJobInput) (usecaseconversion.ProcessJobOutput, error)
-	HandleFailure(ctx context.Context, input usecaseconversion.ProcessJobInput, cause error) error
+	HandleFailure(ctx context.Context, input usecaseconversion.ProcessJobInput, cause error) (usecaseconversion.ProcessJobOutput, error)
 }
 
 type Observer interface {
@@ -40,25 +37,37 @@ type Observer interface {
 
 // Config groups the RabbitMQ runtime settings for the worker.
 type Config struct {
-	URL            string
-	ReconnectDelay time.Duration
-	Prefetch       int
-	RetryMax       int
-	RetryDelay     time.Duration
-	Processor      Processor
-	Observer       Observer
+	URL                 string
+	ReconnectDelay      time.Duration
+	DialTimeout         time.Duration
+	DrainTimeout        time.Duration
+	JobTimeout          time.Duration
+	FinalizationTimeout time.Duration
+	Prefetch            int
+	RetryMax            int
+	RetryDelay          time.Duration
+	BrokerRetryMax      int
+	BrokerRetryDelay    time.Duration
+	Processor           Processor
+	Observer            Observer
 }
 
 // Worker mantém a conexão base com o RabbitMQ e consome a fila de conversão.
 type Worker struct {
-	url            string
-	reconnectDelay time.Duration
-	prefetch       int
-	retryMax       int
-	retryDelay     time.Duration
-	logger         *slog.Logger
-	processor      Processor
-	observer       Observer
+	url                 string
+	reconnectDelay      time.Duration
+	dialTimeout         time.Duration
+	drainTimeout        time.Duration
+	jobTimeout          time.Duration
+	finalizationTimeout time.Duration
+	prefetch            int
+	retryMax            int
+	retryDelay          time.Duration
+	brokerRetryMax      int
+	brokerRetryDelay    time.Duration
+	logger              *slog.Logger
+	processor           Processor
+	observer            Observer
 
 	mu      sync.RWMutex
 	conn    *amqp.Connection
@@ -70,6 +79,18 @@ func NewWorker(cfg Config, logger *slog.Logger) *Worker {
 	if cfg.ReconnectDelay <= 0 {
 		cfg.ReconnectDelay = 2 * time.Second
 	}
+	if cfg.DialTimeout <= 0 {
+		cfg.DialTimeout = 5 * time.Second
+	}
+	if cfg.DrainTimeout <= 0 {
+		cfg.DrainTimeout = 10 * time.Second
+	}
+	if cfg.JobTimeout <= 0 {
+		cfg.JobTimeout = 5 * time.Minute
+	}
+	if cfg.FinalizationTimeout <= 0 || cfg.FinalizationTimeout >= cfg.JobTimeout {
+		cfg.FinalizationTimeout = min(5*time.Second, cfg.JobTimeout/4)
+	}
 	if cfg.Prefetch <= 0 {
 		cfg.Prefetch = 1
 	}
@@ -79,19 +100,31 @@ func NewWorker(cfg Config, logger *slog.Logger) *Worker {
 	if cfg.RetryDelay <= 0 {
 		cfg.RetryDelay = 250 * time.Millisecond
 	}
+	if cfg.BrokerRetryMax <= 0 {
+		cfg.BrokerRetryMax = 5
+	}
+	if cfg.BrokerRetryDelay <= 0 {
+		cfg.BrokerRetryDelay = 15 * time.Second
+	}
 	if logger == nil {
 		logger = slog.Default()
 	}
 
 	return &Worker{
-		url:            cfg.URL,
-		reconnectDelay: cfg.ReconnectDelay,
-		prefetch:       cfg.Prefetch,
-		retryMax:       cfg.RetryMax,
-		retryDelay:     cfg.RetryDelay,
-		logger:         logger,
-		processor:      cfg.Processor,
-		observer:       cfg.Observer,
+		url:                 cfg.URL,
+		reconnectDelay:      cfg.ReconnectDelay,
+		dialTimeout:         cfg.DialTimeout,
+		drainTimeout:        cfg.DrainTimeout,
+		jobTimeout:          cfg.JobTimeout,
+		finalizationTimeout: cfg.FinalizationTimeout,
+		prefetch:            cfg.Prefetch,
+		retryMax:            cfg.RetryMax,
+		retryDelay:          cfg.RetryDelay,
+		brokerRetryMax:      cfg.BrokerRetryMax,
+		brokerRetryDelay:    cfg.BrokerRetryDelay,
+		logger:              logger,
+		processor:           cfg.Processor,
+		observer:            cfg.Observer,
 	}
 }
 
@@ -100,32 +133,24 @@ func (w *Worker) Name() string {
 }
 
 func (w *Worker) Run(ctx context.Context) error {
-	for {
+	if w.prefetch > config.MaxRabbitMQPrefetch {
+		return fmt.Errorf("RabbitMQ prefetch exceeds %d", config.MaxRabbitMQPrefetch)
+	}
+	for ctx.Err() == nil {
+		err := w.runSession(ctx)
+		w.setDisconnected(err)
+		if errors.Is(err, errSessionDrainTimeout) {
+			return err
+		}
 		if ctx.Err() != nil {
-			w.disconnect()
 			return nil
 		}
-
-		conn, err := amqp.Dial(w.url)
-		if err != nil {
-			w.setDisconnected(err)
-			w.logger.Warn("rabbitmq connection failed", "err", err)
-			if !waitForNextAttempt(ctx, w.reconnectDelay) {
-				return nil
-			}
-			continue
-		}
-
-		if err := w.runConnected(ctx, conn); err != nil {
-			w.logger.Warn("rabbitmq worker cycle failed", "err", err)
-			w.setDisconnected(err)
-		}
-		w.disconnect()
-
+		w.logger.Warn("rabbitmq worker cycle failed", "err", err)
 		if !waitForNextAttempt(ctx, w.reconnectDelay) {
 			return nil
 		}
 	}
+	return nil
 }
 
 func (w *Worker) Check(_ context.Context) error {
@@ -141,52 +166,6 @@ func (w *Worker) Check(_ context.Context) error {
 	return fmt.Errorf("not connected: %s", w.lastErr)
 }
 
-func (w *Worker) runConnected(ctx context.Context, conn *amqp.Connection) error {
-	channel, err := conn.Channel()
-	if err != nil {
-		return err
-	}
-	defer func() { _ = channel.Close() }()
-
-	if err := w.setupTopology(channel); err != nil {
-		return err
-	}
-
-	deliveries, err := channel.Consume(defaultQueue, defaultConsumerTag, false, false, false, false, nil)
-	if err != nil {
-		return err
-	}
-
-	w.setConnected(conn)
-	w.logger.Info("rabbitmq consumer connected", "queue", defaultQueue, "prefetch", w.prefetch)
-
-	connCloseCh := conn.NotifyClose(make(chan *amqp.Error, 1))
-	channelCloseCh := channel.NotifyClose(make(chan *amqp.Error, 1))
-	consumeDone := make(chan error, 1)
-
-	go func() {
-		consumeDone <- w.consume(ctx, deliveries)
-	}()
-
-	select {
-	case <-ctx.Done():
-		_ = channel.Cancel(defaultConsumerTag, false)
-		return nil
-	case err := <-consumeDone:
-		return err
-	case amqpErr := <-connCloseCh:
-		if amqpErr == nil {
-			return errors.New("connection closed")
-		}
-		return amqpErr
-	case amqpErr := <-channelCloseCh:
-		if amqpErr == nil {
-			return errors.New("channel closed")
-		}
-		return amqpErr
-	}
-}
-
 func (w *Worker) setupTopology(channel *amqp.Channel) error {
 	if err := channel.ExchangeDeclare(defaultExchange, "direct", true, false, false, false, nil); err != nil {
 		return err
@@ -199,147 +178,29 @@ func (w *Worker) setupTopology(channel *amqp.Channel) error {
 			return err
 		}
 	}
+	if err := setupRetryTopology(channel); err != nil {
+		return err
+	}
 	return channel.Qos(w.prefetch, 0, false)
 }
 
-func (w *Worker) consume(ctx context.Context, deliveries <-chan amqp.Delivery) error {
+func (w *Worker) consume(ctx context.Context, session consumerSession) error {
 	for {
 		select {
 		case <-ctx.Done():
-			return nil
-		case delivery, ok := <-deliveries:
+			return ctx.Err()
+		case delivery, ok := <-session.deliveries:
 			if !ok {
 				return errors.New("delivery channel closed")
 			}
-			if err := w.handleDelivery(ctx, delivery); err != nil {
-				w.logger.Warn("rabbitmq delivery handling error", "err", err)
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			if err := w.handleDelivery(ctx, session, delivery); err != nil {
+				return fmt.Errorf("handle delivery: %w", err)
 			}
 		}
 	}
-}
-
-func (w *Worker) handleDelivery(ctx context.Context, delivery amqp.Delivery) error {
-	job, err := decodeJob(delivery.Body)
-	if err != nil {
-		w.logger.Warn("invalid conversion payload", "routing_key", delivery.RoutingKey, "err", err)
-		return delivery.Reject(false)
-	}
-
-	logger := w.jobLogger(job).With("routing_key", delivery.RoutingKey)
-	logger.Info("conversion job received")
-	start := time.Now()
-	jobCtx := appshared.WithCorrelationID(ctx, job.JobID)
-	jobCtx, span := otel.Tracer("vms-convert/rabbitmq").Start(jobCtx, "convert_job")
-	span.SetAttributes(
-		attribute.String("correlation_id", job.JobID),
-		attribute.String("messaging.system", "rabbitmq"),
-		attribute.String("messaging.destination", defaultQueue),
-		attribute.String("messaging.rabbitmq.routing_key", delivery.RoutingKey),
-		attribute.String("vms.job_id", job.JobID),
-		attribute.String("vms.media_type", string(job.MediaType)),
-		attribute.String("vms.media_id", strconv.FormatUint(job.MediaID, 10)),
-	)
-	defer span.End()
-
-	output, err := w.processWithRetry(jobCtx, job)
-	if err != nil {
-		span.RecordError(err)
-		span.SetStatus(otelcodes.Error, err.Error())
-		w.recordJob(job.MediaType, "requeued", time.Since(start))
-		logger.Warn("conversion job failed and will be requeued", "err", err)
-		return delivery.Nack(false, true)
-	}
-
-	switch output.Outcome {
-	case usecaseconversion.ProcessOutcomeConverted,
-		usecaseconversion.ProcessOutcomeAlreadyCompleted,
-		usecaseconversion.ProcessOutcomeAlreadyProcessing,
-		usecaseconversion.ProcessOutcomeAlreadyTerminal,
-		usecaseconversion.ProcessOutcomeCaptureNotCompleted,
-		usecaseconversion.ProcessOutcomeFailed:
-		span.SetAttributes(attribute.String("vms.process_outcome", string(output.Outcome)))
-		w.recordJob(job.MediaType, string(output.Outcome), time.Since(start))
-		logger.Info("conversion job acknowledged", "outcome", output.Outcome)
-		return delivery.Ack(false)
-	case usecaseconversion.ProcessOutcomeCompletionPending:
-		pendingErr := errors.New("conversion completion cleanup pending")
-		span.RecordError(pendingErr)
-		span.SetStatus(otelcodes.Error, pendingErr.Error())
-		span.SetAttributes(attribute.String("vms.process_outcome", string(output.Outcome)))
-		w.recordJob(job.MediaType, string(output.Outcome), time.Since(start))
-		logger.Warn("conversion job requeued with completion pending", "outcome", output.Outcome)
-		return delivery.Nack(false, true)
-	default:
-		outcomeErr := fmt.Errorf("unknown process outcome %q", output.Outcome)
-		span.RecordError(outcomeErr)
-		span.SetStatus(otelcodes.Error, outcomeErr.Error())
-		w.recordJob(job.MediaType, "unknown_outcome", time.Since(start))
-		logger.Error("conversion job returned unknown outcome", "outcome", output.Outcome)
-		return delivery.Nack(false, true)
-	}
-}
-
-func (w *Worker) processWithRetry(ctx context.Context, job conversionjob.Job) (usecaseconversion.ProcessJobOutput, error) {
-	if w.processor == nil {
-		return usecaseconversion.ProcessJobOutput{}, errors.New("processor is required")
-	}
-
-	var lastErr error
-	var leaseStartedAt *time.Time
-	var leaseGeneration *uint64
-	for attempt := 1; attempt <= w.retryMax; attempt++ {
-		attemptLogger := w.jobLogger(job).With("attempt", attempt, "retry_max", w.retryMax)
-		attemptLogger.Info("processing conversion job")
-
-		output, err := w.processor.Execute(ctx, usecaseconversion.ProcessJobInput{
-			Job:             job,
-			LeaseStartedAt:  leaseStartedAt,
-			LeaseGeneration: leaseGeneration,
-		})
-		if err == nil {
-			attemptLogger.Info("conversion job attempt completed", "outcome", output.Outcome)
-			return output, nil
-		}
-
-		lastErr = err
-		if currentLease := usecaseconversion.LeaseStartedAtFromError(err); currentLease != nil {
-			leaseStartedAt = currentLease
-		}
-		if currentGeneration := usecaseconversion.LeaseGenerationFromError(err); currentGeneration != nil {
-			leaseGeneration = currentGeneration
-		}
-		if attempt == w.retryMax {
-			break
-		}
-
-		attemptLogger.Warn("conversion job attempt failed", "err", err)
-		w.recordRetry(job.MediaType)
-		if !waitForNextAttempt(ctx, w.retryDelay) {
-			return usecaseconversion.ProcessJobOutput{}, ctx.Err()
-		}
-	}
-
-	if lastErr == nil {
-		lastErr = errors.New("conversion job failed")
-	}
-	if errors.Is(lastErr, usecaseconversion.ErrCompletionFinalizationPending) {
-		w.jobLogger(job).Warn("conversion job completed but original cleanup is still pending", "retry_max", w.retryMax, "err", lastErr)
-		return usecaseconversion.ProcessJobOutput{Outcome: usecaseconversion.ProcessOutcomeCompletionPending}, nil
-	}
-	if leaseGeneration == nil {
-		// No claim means this delivery cannot mark a possibly newer attempt failed.
-		return usecaseconversion.ProcessJobOutput{}, lastErr
-	}
-	if err := w.processor.HandleFailure(ctx, usecaseconversion.ProcessJobInput{
-		Job:             job,
-		LeaseStartedAt:  leaseStartedAt,
-		LeaseGeneration: leaseGeneration,
-	}, lastErr); err != nil {
-		return usecaseconversion.ProcessJobOutput{}, errors.Join(lastErr, err)
-	}
-	w.jobLogger(job).Warn("conversion job marked failed after retry exhaustion", "retry_max", w.retryMax, "err", lastErr)
-
-	return usecaseconversion.ProcessJobOutput{Outcome: usecaseconversion.ProcessOutcomeFailed}, nil
 }
 
 func (w *Worker) jobLogger(job conversionjob.Job) *slog.Logger {
@@ -376,20 +237,6 @@ func (w *Worker) setDisconnected(err error) {
 		return
 	}
 	w.lastErr = "disconnected"
-	if w.observer != nil {
-		w.observer.SetConnected(false)
-	}
-}
-
-func (w *Worker) disconnect() {
-	w.mu.Lock()
-	conn := w.conn
-	w.conn = nil
-	w.mu.Unlock()
-
-	if conn != nil && !conn.IsClosed() {
-		_ = conn.Close()
-	}
 	if w.observer != nil {
 		w.observer.SetConnected(false)
 	}

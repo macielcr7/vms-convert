@@ -1,15 +1,19 @@
 package local
 
-import "testing"
+import (
+	"path/filepath"
+	"testing"
+)
 
 func TestResolverResolve(t *testing.T) {
-	resolver := NewResolver("/data/media")
+	base := t.TempDir()
+	resolver := NewResolver(base)
 
 	resolved, err := resolver.Resolve("recordings/2026/03/07/recording_1.dav")
 	if err != nil {
 		t.Fatalf("Resolve() err=%v", err)
 	}
-	if resolved != "/data/media/recordings/2026/03/07/recording_1.dav" {
+	if resolved != filepath.Join(base, "recordings", "2026", "03", "07", "recording_1.dav") {
 		t.Fatalf("resolved=%q", resolved)
 	}
 }

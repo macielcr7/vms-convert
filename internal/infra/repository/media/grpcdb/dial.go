@@ -20,7 +20,7 @@ type DialResult struct {
 	System systempb.VmsDatabaseSystemServiceClient
 }
 
-func Dial(ctx context.Context, addr string, dialTimeout time.Duration) (DialResult, error) {
+func Dial(ctx context.Context, addr string, dialTimeout, rpcTimeout time.Duration) (DialResult, error) {
 	dialCtx, cancel := context.WithTimeout(ctx, dialTimeout)
 	defer cancel()
 
@@ -29,7 +29,10 @@ func Dial(ctx context.Context, addr string, dialTimeout time.Duration) (DialResu
 		addr,
 		grpc.WithTransportCredentials(insecure.NewCredentials()),
 		grpc.WithStatsHandler(otelgrpc.NewClientHandler()),
-		grpc.WithUnaryInterceptor(grpcmeta.UnaryClientCorrelationInterceptor(appshared.CorrelationIDFromContext)),
+		grpc.WithChainUnaryInterceptor(
+			grpcmeta.UnaryClientTimeout(rpcTimeout),
+			grpcmeta.UnaryClientCorrelationInterceptor(appshared.CorrelationIDFromContext),
+		),
 	)
 	if err != nil {
 		return DialResult{}, fmt.Errorf("dial vms-database media: %w", err)
