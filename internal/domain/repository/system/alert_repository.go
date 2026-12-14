@@ -11,6 +11,13 @@ const (
 	AlertSeverityCritical AlertSeverity = "critical"
 )
 
+// Repair alerts use the same discriminator as Database reconciliation and retention.
+const (
+	RepairAlertTitle    = "Converted media requires repair"
+	AlertMediaMissing   = "MEDIA_MISSING"
+	AlertStorageWarning = "STORAGE_WARNING"
+)
+
 type UpsertAlertInput struct {
 	AlertType    string
 	Severity     AlertSeverity
@@ -23,4 +30,5 @@ type UpsertAlertInput struct {
 
 type AlertRepository interface {
 	Upsert(ctx context.Context, input UpsertAlertInput) error
+	HasOpenRepair(ctx context.Context, resourceType string, resourceID uint64) (bool, error)
 }

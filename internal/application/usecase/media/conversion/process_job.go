@@ -49,7 +49,7 @@ const (
 	ProcessOutcomeCaptureNotCompleted ProcessOutcome = "capture_not_completed"
 	// ProcessOutcomeCompletionPending indicates completion metadata is durable but original cleanup still needs retry.
 	ProcessOutcomeCompletionPending ProcessOutcome = "completion_pending"
-	// ProcessOutcomeRepairRequired indicates a missing or invalid completed artifact with a persisted alert.
+	// ProcessOutcomeRepairRequired indicates a completed artifact with a persisted repair alert.
 	ProcessOutcomeRepairRequired ProcessOutcome = "repair_required"
 	// ProcessOutcomeFailed indicates the job reached a terminal failed state in the DB.
 	ProcessOutcomeFailed ProcessOutcome = "failed"
@@ -98,8 +98,7 @@ func (u ProcessJob) Execute(ctx context.Context, input ProcessJobInput) (Process
 		return ProcessJobOutput{}, err
 	}
 	leaseStartedAt := cloneTime(input.LeaseStartedAt)
-	leaseGeneration := cloneGeneration(input.LeaseGeneration)
-	acquired := false
+	var claimed *mediarepo.Record
 	for attempt := 0; attempt < maxAcquireAttempts; attempt++ {
 		current, err := u.MediaRepository.Get(ctx, input.Job.MediaType, input.Job.MediaID)
 		if err != nil {
@@ -113,16 +112,20 @@ func (u ProcessJob) Execute(ctx context.Context, input ProcessJobInput) (Process
 			return ProcessJobOutput{}, err
 		}
 
-		output, proceed, err := u.evaluateCurrentState(ctx, input.Job, current, leaseGeneration)
+		output, proceed, err := u.evaluateCurrentState(ctx, input.Job, current, input.LeaseGeneration)
 		if err != nil {
 			return ProcessJobOutput{}, err
 		}
 		if !proceed {
 			return output, nil
 		}
-		if current.ConversionStatus == mediarepo.ConversionStatusConverting && sameGeneration(current.ConversionGeneration, leaseGeneration) {
-			acquired = true
-			break
+		var expectedStartedAt *time.Time
+		if current.ConversionStatus == mediarepo.ConversionStatusConverting {
+			if sameGeneration(current.ConversionGeneration, input.LeaseGeneration) {
+				claimed = &current
+				break
+			}
+			expectedStartedAt = current.ConversionStartedAt
 		}
 
 		startedAt := normalizeLeaseTimestamp(useClock(u.Clock).Now().UTC())
@@ -133,7 +136,7 @@ func (u ProcessJob) Execute(ctx context.Context, input ProcessJobInput) (Process
 			Job:                input.Job,
 			StartedAt:          &startedAt,
 			ExpectedStatus:     current.ConversionStatus,
-			ExpectedStartedAt:  current.ConversionStartedAt,
+			ExpectedStartedAt:  expectedStartedAt,
 			ExpectedGeneration: current.ConversionGeneration,
 		})
 		if errors.Is(err, mediarepo.ErrConversionStateConflict) {
@@ -143,25 +146,25 @@ func (u ProcessJob) Execute(ctx context.Context, input ProcessJobInput) (Process
 			return ProcessJobOutput{}, err
 		}
 		leaseStartedAt = cloneTime(&startedAt)
-		generation := current.ConversionGeneration + 1
-		leaseGeneration = &generation
-		if err := u.cleanupPreviousArtifacts(ctx, input.Job, generation); err != nil {
-			slog.WarnContext(ctx, "could not remove superseded MP4 artifacts", "media_id", input.Job.MediaID, "generation", generation, "err", err)
+		current.ConversionGeneration++
+		if err := u.cleanupPreviousArtifacts(ctx, input.Job, current.ConversionGeneration); err != nil {
+			slog.WarnContext(ctx, "could not remove superseded MP4 artifacts", "media_id", input.Job.MediaID, "generation", current.ConversionGeneration, "err", err)
 		}
-		acquired = true
+		claimed = &current
 		break
 	}
-	if !acquired {
+	if claimed == nil {
 		return ProcessJobOutput{Outcome: ProcessOutcomeAlreadyProcessing}, nil
 	}
 
-	targetPath := generationTarget(input.Job.TargetFilePath, *leaseGeneration)
-	stored, err := u.findReusableArtifact(ctx, targetPath, input.Job.TargetFilePath, *leaseGeneration)
+	generation := claimed.ConversionGeneration
+	targetPath := generationTarget(input.Job.TargetFilePath, generation)
+	stored, err := u.findReusableArtifact(ctx, targetPath, input.Job.TargetFilePath, generation)
 	if err != nil {
-		return ProcessJobOutput{}, wrapLeaseError(err, leaseStartedAt, leaseGeneration)
+		return ProcessJobOutput{}, wrapLeaseError(err, leaseStartedAt, &generation)
 	}
 	if stored != nil {
-		return u.completeOwnedLease(ctx, input.Job, *stored, leaseStartedAt, *leaseGeneration)
+		return u.completeOwnedLease(ctx, input.Job, *stored, leaseStartedAt, *claimed)
 	}
 
 	result, err := u.Remuxer.Remux(ctx, mediasvc.RemuxInput{
@@ -171,11 +174,11 @@ func (u ProcessJob) Execute(ctx context.Context, input ProcessJobInput) (Process
 	})
 	if err != nil {
 		if errors.Is(err, mediasvc.ErrInvalidArtifact) || errors.Is(err, mediasvc.ErrSizeLimit) {
-			return u.failOwnedLease(ctx, input.Job, err, leaseStartedAt, *leaseGeneration)
+			return u.failOwnedLease(ctx, input.Job, err, leaseStartedAt, generation)
 		}
-		return ProcessJobOutput{}, wrapLeaseError(err, leaseStartedAt, leaseGeneration)
+		return ProcessJobOutput{}, wrapLeaseError(err, leaseStartedAt, &generation)
 	}
-	return u.completeOwnedLease(ctx, input.Job, result, leaseStartedAt, *leaseGeneration)
+	return u.completeOwnedLease(ctx, input.Job, result, leaseStartedAt, *claimed)
 }
 
 // A retry under the same claim may find the output before its completion RPC
@@ -247,7 +250,8 @@ func (u ProcessJob) HandleFailure(ctx context.Context, input ProcessJobInput, ca
 	return u.failOwnedLease(ctx, input.Job, cause, input.LeaseStartedAt, *input.LeaseGeneration)
 }
 
-func (u ProcessJob) completeOwnedLease(ctx context.Context, job conversionjob.Job, result conversionresult.Result, leaseStartedAt *time.Time, generation uint64) (ProcessJobOutput, error) {
+func (u ProcessJob) completeOwnedLease(ctx context.Context, job conversionjob.Job, result conversionresult.Result, leaseStartedAt *time.Time, current mediarepo.Record) (ProcessJobOutput, error) {
+	generation := current.ConversionGeneration
 	if err := result.Validate(); err != nil {
 		return ProcessJobOutput{}, wrapLeaseError(err, leaseStartedAt, &generation)
 	}
@@ -270,10 +274,8 @@ func (u ProcessJob) completeOwnedLease(ctx context.Context, job conversionjob.Jo
 		return ProcessJobOutput{}, wrapLeaseError(err, leaseStartedAt, &generation)
 	}
 
-	current := mediarepo.Record{
-		TargetFilePath:       result.TargetFilePath,
-		ConversionGeneration: generation,
-	}
+	current.TargetFilePath = result.TargetFilePath
+	current.OriginalDeleted = false
 	output, err := u.finishCompleted(ctx, job, current, &result)
 	return output, wrapLeaseError(err, leaseStartedAt, &generation)
 }
@@ -328,8 +330,22 @@ func (u ProcessJob) finishCompleted(ctx context.Context, job conversionjob.Job, 
 
 	// The worker that published this generation has already validated its result.
 	// A later delivery must inspect the artifact referenced by the persisted row.
-	if err := u.checkCompletedArtifact(ctx, current.TargetFilePath, validated == nil); err != nil {
+	if err := u.checkCompletedArtifact(ctx, current, validated); err != nil {
 		return u.handleCompletedArtifactError(ctx, job, current.ConversionGeneration, err)
+	}
+	// A retry published before a repair alert may see a replacement MP4.
+	// Inspection alone does not release the original from operator review.
+	if validated == nil {
+		if u.AlertRepository == nil {
+			return ProcessJobOutput{}, markCompletionFinalizationPending(errors.New("repair alert repository is required"))
+		}
+		held, err := u.AlertRepository.HasOpenRepair(ctx, resourceTypeFromMediaType(job.MediaType), job.MediaID)
+		if err != nil {
+			return ProcessJobOutput{}, markCompletionFinalizationPending(err)
+		}
+		if held {
+			return ProcessJobOutput{Outcome: ProcessOutcomeRepairRequired}, nil
+		}
 	}
 	if err := u.finalizeOriginalDeletion(ctx, job, current.ConversionGeneration); err != nil {
 		return ProcessJobOutput{}, markCompletionFinalizationPending(err)
@@ -340,7 +356,8 @@ func (u ProcessJob) finishCompleted(ctx context.Context, job conversionjob.Job, 
 	return ProcessJobOutput{Outcome: ProcessOutcomeConverted, Result: validated}, nil
 }
 
-func (u ProcessJob) checkCompletedArtifact(ctx context.Context, targetPath string, inspect bool) error {
+func (u ProcessJob) checkCompletedArtifact(ctx context.Context, current mediarepo.Record, validated *conversionresult.Result) error {
+	targetPath := current.TargetFilePath
 	if targetPath == "" {
 		return fmt.Errorf("%w: persisted MP4 path is empty", errCompletedArtifactMissing)
 	}
@@ -351,11 +368,17 @@ func (u ProcessJob) checkCompletedArtifact(ctx context.Context, targetPath strin
 	if !exists {
 		return fmt.Errorf("%w: %q", errCompletedArtifactMissing, targetPath)
 	}
-	if !inspect {
-		return nil
+	if validated == nil {
+		inspected, err := u.inspectArtifact(ctx, targetPath)
+		if err != nil {
+			return err
+		}
+		validated = &inspected
 	}
-	_, err = u.inspectArtifact(ctx, targetPath)
-	return err
+	if err := validated.CheckRecordingWindow(current.CaptureDuration); err != nil {
+		return fmt.Errorf("measured capture: %w", err)
+	}
+	return validated.CheckRecordingWindow(current.RecordingWindow)
 }
 
 func (u ProcessJob) inspectArtifact(ctx context.Context, targetPath string) (conversionresult.Result, error) {
@@ -376,9 +399,9 @@ func (u ProcessJob) handleCompletedArtifactError(ctx context.Context, job conver
 	var alertType string
 	switch {
 	case errors.Is(cause, errCompletedArtifactMissing):
-		alertType = "MEDIA_MISSING"
-	case errors.Is(cause, mediasvc.ErrInvalidArtifact):
-		alertType = "STORAGE_WARNING"
+		alertType = systemrepo.AlertMediaMissing
+	case errors.Is(cause, mediasvc.ErrInvalidArtifact), errors.Is(cause, conversionresult.ErrRecordingDurationMismatch):
+		alertType = systemrepo.AlertStorageWarning
 	default:
 		return ProcessJobOutput{}, markCompletionFinalizationPending(cause)
 	}
@@ -390,7 +413,7 @@ func (u ProcessJob) handleCompletedArtifactError(ctx context.Context, job conver
 	if err := u.AlertRepository.Upsert(ctx, systemrepo.UpsertAlertInput{
 		AlertType:    alertType,
 		Severity:     systemrepo.AlertSeverityHigh,
-		Title:        "Converted media requires repair",
+		Title:        systemrepo.RepairAlertTitle,
 		Message:      mediarepo.NormalizeErrorMessage(fmt.Sprintf("The MP4 for %s %d, generation %d, requires repair. %v", resourceType, job.MediaID, generation, cause)),
 		Source:       "vms-convert",
 		ResourceType: resourceType,

@@ -1,11 +1,11 @@
 package grpcdb
 
 import (
-	"errors"
-
-	mediarepo "github.com/macielcr7/vms-convert/internal/domain/repository/media"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
+
+	mediarepo "github.com/macielcr7/vms-convert/internal/domain/repository/media"
+	"github.com/macielcr7/vms-convert/internal/infra/service/shared/grpcmeta"
 )
 
 func mapGRPCError(err error) error {
@@ -23,11 +23,7 @@ func mapGRPCError(err error) error {
 		return mediarepo.ErrMediaNotFound
 	case codes.Aborted, codes.FailedPrecondition:
 		return mediarepo.ErrConversionStateConflict
-	case codes.InvalidArgument:
-		return errors.New(st.Message())
-	case codes.Unavailable, codes.DeadlineExceeded:
-		return errors.New("vms-database unavailable")
 	default:
-		return errors.New(st.Message())
+		return grpcmeta.DatabaseError(st)
 	}
 }

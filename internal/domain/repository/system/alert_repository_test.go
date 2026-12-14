@@ -13,6 +13,10 @@ func (s *alertRepositoryStub) Upsert(context.Context, UpsertAlertInput) error {
 	return nil
 }
 
+func (s *alertRepositoryStub) HasOpenRepair(context.Context, string, uint64) (bool, error) {
+	return false, nil
+}
+
 func TestAlertRepository_InterfaceContract(t *testing.T) {
 	var repo AlertRepository = &alertRepositoryStub{}
 

@@ -162,7 +162,7 @@ recording_completed() {
 }
 
 if [[ -z ${VMS_DATABASE_BUILD_CONTEXT:-} ]]; then
-  database_tag=v0.2.0
+  database_tag=v0.3.0
   export VMS_DATABASE_BUILD_CONTEXT="$tmp_dir/vms-database"
   echo "Fetching public vms-database $database_tag"
   "$git_bin" init --quiet "$VMS_DATABASE_BUILD_CONTEXT"

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"os/exec"
+	"strconv"
 	"strings"
 
 	localfs "github.com/macielcr7/vms-convert/internal/infra/filesystem/local"
@@ -14,9 +15,10 @@ import (
 const defaultRawVideoFrameRate = "25"
 
 type sourceMediaInfo struct {
-	FormatName   string
-	VideoCodec   string
-	AvgFrameRate string
+	FormatName       string
+	VideoCodec       string
+	AvgFrameRate     string
+	legacyDHAVOffset int
 }
 
 type ffprobeSourcePayload struct {
@@ -36,6 +38,9 @@ func planFFmpegRemuxArgs(ctx context.Context, ffprobeBin, sourcePath, targetPath
 		return defaultFFmpegRemuxArgs(sourcePath, targetPath)
 	}
 
+	if ctx.Err() == nil && requiresGeneratedPTS(info) {
+		info.legacyDHAVOffset = legacyDHAVOffset(sourcePath, info)
+	}
 	return buildFFmpegRemuxArgs(sourcePath, targetPath, info, sourceFrameRate)
 }
 
@@ -45,7 +50,11 @@ func defaultFFmpegRemuxArgs(sourcePath, targetPath string) []string {
 
 func buildFFmpegRemuxArgs(sourcePath, targetPath string, info sourceMediaInfo, sourceFrameRate string) []string {
 	args := []string{"-y"}
-	if requiresGeneratedPTS(info) {
+	if info.legacyDHAVOffset > 0 {
+		// DHAV carries the original packet timestamps. Keep them even when
+		// the job supplies a frame rate for elementary streams.
+		args = append(args, "-skip_initial_bytes", strconv.Itoa(info.legacyDHAVOffset), "-f", "dhav")
+	} else if requiresGeneratedPTS(info) {
 		args = append(args, "-fflags", "+genpts", "-r", resolveInputFrameRate(info, sourceFrameRate))
 	}
 	args = append(args, "-i", sourcePath, "-c", "copy", "-f", "mp4", targetPath)

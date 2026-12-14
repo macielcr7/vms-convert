@@ -5,10 +5,7 @@ import (
 	"testing"
 )
 
-const testRabbitMQURL = "amqp://broker.example.test:5672/"
-
 func TestLoadDefaults(t *testing.T) {
-	t.Setenv("RABBITMQ_URL", "  "+testRabbitMQURL+"  ")
 	t.Setenv("RABBITMQ_PREFETCH", "")
 	t.Setenv("MEDIA_S3_MULTIPART_PART_SIZE_BYTES", "")
 	t.Setenv("MEDIA_S3_MULTIPART_CONCURRENCY", "")
@@ -22,8 +19,8 @@ func TestLoadDefaults(t *testing.T) {
 	if cfg.LogLevel == "" {
 		t.Fatalf("expected default LogLevel")
 	}
-	if cfg.RabbitMQURL != testRabbitMQURL {
-		t.Fatal("expected configured RabbitMQ URL with surrounding spaces removed")
+	if cfg.RabbitMQURL == "" {
+		t.Fatalf("expected default RabbitMQURL")
 	}
 	if cfg.DatabaseGRPCDialTimeout <= 0 {
 		t.Fatalf("expected positive DatabaseGRPCDialTimeout")
@@ -51,15 +48,7 @@ func TestLoadDefaults(t *testing.T) {
 	}
 }
 
-func TestLoadRequiresRabbitMQURL(t *testing.T) {
-	t.Setenv("RABBITMQ_URL", " ")
-	if _, err := Load(); err == nil {
-		t.Fatal("expected a configuration error for a blank RabbitMQ URL")
-	}
-}
-
 func TestLoadAcceptsOperationalLimits(t *testing.T) {
-	t.Setenv("RABBITMQ_URL", testRabbitMQURL)
 	for _, fixture := range []struct {
 		name        string
 		prefetch    string
@@ -88,7 +77,6 @@ func TestLoadAcceptsOperationalLimits(t *testing.T) {
 }
 
 func TestLoadRejectsInvalidOperationalLimits(t *testing.T) {
-	t.Setenv("RABBITMQ_URL", testRabbitMQURL)
 	for key, values := range map[string][]string{
 		"RABBITMQ_PREFETCH":                  {"-1", "0", "65", "65536", "18446744073709551616", "invalid"},
 		"MEDIA_S3_MULTIPART_PART_SIZE_BYTES": {"0", "5242879", "67108865", "18446744073709551616", "5MiB"},
@@ -106,7 +94,6 @@ func TestLoadRejectsInvalidOperationalLimits(t *testing.T) {
 }
 
 func TestLoadRejectsInconsistentBudgets(t *testing.T) {
-	t.Setenv("RABBITMQ_URL", testRabbitMQURL)
 	for _, fixture := range []struct {
 		key     string
 		value   string

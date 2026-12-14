@@ -114,6 +114,9 @@ func TestRepositoryGetRecording(t *testing.T) {
 			Recording: &mediapb.Recording{
 				Id:                  91,
 				Status:              commonpb.RecordingStatus_RECORDING_STATUS_COMPLETED,
+				StartTime:           timestamppb.New(startedAt.Add(-15 * time.Second)),
+				EndTime:             timestamppb.New(startedAt),
+				DurationSeconds:     15,
 				FilePath:            "recordings/2026/03/07/recording_91.dav",
 				Mp4FilePath:         "recordings/2026/03/07/recording_91.mp4",
 				ConversionStatus:    commonpb.ConversionStatus_CONVERSION_STATUS_COMPLETED,
@@ -134,6 +137,9 @@ func TestRepositoryGetRecording(t *testing.T) {
 	if !item.CaptureCompleted {
 		t.Fatal("expected CaptureCompleted=true")
 	}
+	if item.RecordingWindow != 15*time.Second {
+		t.Fatalf("RecordingWindow=%v want=15s", item.RecordingWindow)
+	}
 	if item.SourceFilePath != "recordings/2026/03/07/recording_91.dav" {
 		t.Fatalf("SourceFilePath=%q", item.SourceFilePath)
 	}
@@ -148,7 +154,42 @@ func TestRepositoryGetRecording(t *testing.T) {
 	}
 }
 
+func TestRecordingWindowUsesOnlyConsistentCatalogTiming(t *testing.T) {
+	start := timestamppb.New(time.Date(2026, 3, 7, 11, 59, 0, 0, time.UTC))
+	end := timestamppb.New(start.AsTime().Add(15 * time.Second))
+	for _, tc := range []struct {
+		name       string
+		start, end *timestamppb.Timestamp
+		duration   uint32
+		want       time.Duration
+	}{
+		{"legacy window", start, end, 0, 15 * time.Second},
+		{"rounded", start, end, 14, 15 * time.Second},
+		{"inconsistent", start, end, 60, 0},
+		{"missing start", nil, end, 15, 0},
+		{"missing end", start, nil, 15, 0},
+		{"invalid timestamp", start, &timestamppb.Timestamp{Nanos: -1}, 15, 0},
+		{"unknown start", timestamppb.New(time.Time{}), end, 0, 0},
+		{"empty window", start, start, 0, 0},
+		{"reversed", end, start, 15, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			item := mapRecording(&mediapb.Recording{Status: commonpb.RecordingStatus_RECORDING_STATUS_COMPLETED,
+				StartTime: tc.start, EndTime: tc.end, DurationSeconds: tc.duration})
+			if item.RecordingWindow != tc.want {
+				t.Fatalf("RecordingWindow=%v, want %v", item.RecordingWindow, tc.want)
+			}
+		})
+	}
+	interrupted := mapRecording(&mediapb.Recording{Status: commonpb.RecordingStatus_RECORDING_STATUS_FAILED,
+		StartTime: start, EndTime: end, DurationSeconds: 15})
+	if interrupted.RecordingWindow != 0 {
+		t.Fatalf("interrupted recording has window %v", interrupted.RecordingWindow)
+	}
+}
+
 func TestRepositoryGetReplayCaptureCompleted(t *testing.T) {
+	start := time.Date(2026, 3, 7, 11, 59, 0, 0, time.UTC)
 	for _, test := range []struct {
 		status commonpb.ReplayStatus
 		want   bool
@@ -159,11 +200,15 @@ func TestRepositoryGetReplayCaptureCompleted(t *testing.T) {
 	} {
 		t.Run(test.status.String(), func(t *testing.T) {
 			repo := New(&fakeMediaClient{getReplayResp: &mediapb.GetReplaySessionResponse{
-				ReplaySession: &mediapb.ReplaySession{Id: 92, Status: test.status},
+				ReplaySession: &mediapb.ReplaySession{Id: 92, Status: test.status,
+					StartTime: timestamppb.New(start), EndTime: timestamppb.New(start.Add(time.Minute))},
 			}})
 			item, err := repo.Get(context.Background(), conversionjob.MediaTypeReplay, 92)
 			if err != nil || item.CaptureCompleted != test.want {
 				t.Fatalf("Get() CaptureCompleted=%v, err=%v; want %v, nil", item.CaptureCompleted, err, test.want)
+			}
+			if item.RecordingWindow != 0 {
+				t.Fatalf("requested replay range used as capture duration: %v", item.RecordingWindow)
 			}
 		})
 	}
@@ -295,5 +340,25 @@ func TestRepositoryMarkOriginalDeletedReplay(t *testing.T) {
 	}
 	if !client.updateReplay.GetOriginalDeleted() {
 		t.Fatalf("expected OriginalDeleted=true")
+	}
+}
+
+func TestMeasuredDurationIsIndependentOfPlan(t *testing.T) {
+	ms := uint64(15893)
+	r := &mediapb.Recording{CapturedDurationMs: &ms}
+	if mapRecording(r).CaptureDuration != 0 {
+		t.Fatal("incomplete recording")
+	}
+	r.Status = commonpb.RecordingStatus_RECORDING_STATUS_COMPLETED
+	if got := mapRecording(r); got.CaptureDuration != 15893*time.Millisecond || got.RecordingWindow != 0 {
+		t.Fatal("measurement lost")
+	}
+	ms = ^uint64(0)
+	if mapRecording(r).CaptureDuration != 0 {
+		t.Fatal("overflow")
+	}
+	r.CapturedDurationMs = nil
+	if mapRecording(r).CaptureDuration != 0 {
+		t.Fatal("legacy recording")
 	}
 }

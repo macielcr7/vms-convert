@@ -33,9 +33,14 @@ const (
 
 // Record is the current persisted state of a recording or replay session.
 type Record struct {
-	MediaType            conversionjob.MediaType
-	MediaID              uint64
-	CaptureCompleted     bool
+	MediaType        conversionjob.MediaType
+	MediaID          uint64
+	CaptureCompleted bool
+	// CaptureDuration is measured by the Engine and absent on older records.
+	CaptureDuration time.Duration
+	// RecordingWindow is the expected length of a completed recording.
+	// Zero means there is no reliable reference, including all replay requests.
+	RecordingWindow      time.Duration
 	SourceFilePath       string
 	TargetFilePath       string
 	ConversionStatus     ConversionStatus

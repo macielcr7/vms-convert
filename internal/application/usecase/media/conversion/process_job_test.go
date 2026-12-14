@@ -131,8 +131,19 @@ type fakeFileStore struct {
 }
 
 type fakeAlertRepository struct {
-	input *systemrepo.UpsertAlertInput
-	err   error
+	input        *systemrepo.UpsertAlertInput
+	err          error
+	openRepair   bool
+	repairErr    error
+	repairChecks int
+	repairType   string
+	repairID     uint64
+}
+
+func (f *fakeAlertRepository) HasOpenRepair(_ context.Context, kind string, id uint64) (bool, error) {
+	f.repairChecks++
+	f.repairType, f.repairID = kind, id
+	return f.openRepair, f.repairErr
 }
 
 func (f *fakeAlertRepository) Upsert(_ context.Context, input systemrepo.UpsertAlertInput) error {
@@ -380,6 +391,7 @@ func TestProcessJobExecute_ResumesCompletedCleanup(t *testing.T) {
 	}
 
 	output, err := (ProcessJob{
+		AlertRepository: &fakeAlertRepository{},
 		MediaRepository: repo,
 		Remuxer:         remuxer,
 		FileStore:       fileStore,
@@ -471,6 +483,38 @@ func TestProcessJobExecute_Converts(t *testing.T) {
 	}
 	if got, want := repo.callOrder, []string{"mark_converting", "mark_completed", "mark_original_deleted"}; len(got) != len(want) || got[0] != want[0] || got[1] != want[1] || got[2] != want[2] {
 		t.Fatalf("callOrder=%v want=%v", got, want)
+	}
+}
+
+func TestProcessJobExecute_ClaimsRequeuedRecordingWithPreviousStartTime(t *testing.T) {
+	job := newJob(t)
+	previousStart := time.Date(2026, 3, 7, 11, 0, 0, 0, time.UTC)
+	repo := &fakeRepository{
+		records: []mediarepo.Record{{
+			MediaType:            job.MediaType,
+			MediaID:              job.MediaID,
+			SourceFilePath:       job.SourceFilePath,
+			CaptureCompleted:     true,
+			ConversionStatus:     mediarepo.ConversionStatusQueued,
+			ConversionStartedAt:  &previousStart,
+			ConversionGeneration: 3,
+		}},
+	}
+	files := &fakeFileStore{exists: map[string]bool{job.SourceFilePath: true}}
+	output, err := (ProcessJob{
+		MediaRepository: repo,
+		Remuxer:         &fakeRemuxer{result: newResult(t), fileStore: files},
+		FileStore:       files,
+	}).Execute(context.Background(), ProcessJobInput{Job: job})
+	if err != nil || output.Outcome != ProcessOutcomeConverted {
+		t.Fatalf("Execute() outcome=%q err=%v", output.Outcome, err)
+	}
+	if len(repo.markConvertingInputs) != 1 {
+		t.Fatalf("markConvertingCalls=%d want=1", len(repo.markConvertingInputs))
+	}
+	claim := repo.markConvertingInputs[0]
+	if claim.ExpectedStatus != mediarepo.ConversionStatusQueued || claim.ExpectedGeneration != 3 || claim.ExpectedStartedAt != nil {
+		t.Fatalf("unexpected claim for requeued recording: %+v", claim)
 	}
 }
 
@@ -1177,7 +1221,7 @@ func TestProcessJobHandleFailure_RecoversCleanupAfterLostCompletionReply(t *test
 	}
 	files := &fakeFileStore{exists: map[string]bool{job.SourceFilePath: true}}
 	remuxer := &fakeRemuxer{result: newResult(t), inspectResult: newResult(t), fileStore: files}
-	processor := ProcessJob{MediaRepository: repo, FileStore: files, Remuxer: remuxer}
+	processor := ProcessJob{MediaRepository: repo, AlertRepository: &fakeAlertRepository{}, FileStore: files, Remuxer: remuxer}
 
 	_, err := processor.Execute(context.Background(), ProcessJobInput{Job: job})
 	if !errors.Is(err, commitErr) || LeaseGenerationFromError(err) == nil {
