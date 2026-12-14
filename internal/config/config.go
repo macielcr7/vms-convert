@@ -1,7 +1,6 @@
 package config
 
 import (
-	"errors"
 	"fmt"
 	"os"
 	"strconv"
@@ -55,11 +54,6 @@ type Config struct {
 }
 
 func Load() (Config, error) {
-	rabbitMQURL := strings.TrimSpace(os.Getenv("RABBITMQ_URL"))
-	if rabbitMQURL == "" {
-		return Config{}, errors.New("RABBITMQ_URL is required")
-	}
-
 	const mib = int64(1 << 20)
 	const gib = int64(1 << 30)
 	prefetch := envInt64("RABBITMQ_PREFETCH", 1)
@@ -76,7 +70,7 @@ func Load() (Config, error) {
 		DatabaseGRPCAddr:           envString("DATABASE_GRPC_ADDR", "vms-database:50051"),
 		DatabaseGRPCDialTimeout:    envDuration("DATABASE_GRPC_DIAL_TIMEOUT", 5*time.Second),
 		DatabaseGRPCRPCTimeout:     envDuration("DATABASE_GRPC_RPC_TIMEOUT", 5*time.Second),
-		RabbitMQURL:                rabbitMQURL,
+		RabbitMQURL:                envString("RABBITMQ_URL", "amqp://guest:guest@rabbitmq:5672/"),
 		RabbitMQPrefetch:           int(prefetch),
 		RabbitMQDialTimeout:        envDuration("RABBITMQ_DIAL_TIMEOUT", 5*time.Second),
 		RabbitMQRetryMax:           envInt("RABBITMQ_RETRY_MAX", 5),

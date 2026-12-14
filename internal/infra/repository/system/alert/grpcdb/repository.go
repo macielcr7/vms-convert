@@ -16,6 +16,7 @@ const sourceService = "vms-convert"
 
 type systemClient interface {
 	UpsertSystemAlert(ctx context.Context, in *systempb.UpsertSystemAlertRequest, opts ...grpc.CallOption) (*systempb.UpsertSystemAlertResponse, error)
+	ListSystemAlerts(ctx context.Context, in *systempb.ListSystemAlertsRequest, opts ...grpc.CallOption) (*systempb.ListSystemAlertsResponse, error)
 }
 
 type Repository struct {
@@ -49,6 +50,48 @@ func (r *Repository) Upsert(ctx context.Context, input systemrepo.UpsertAlertInp
 	}
 	_, err := r.client.UpsertSystemAlert(ctx, req)
 	return mapGRPCError(err)
+}
+
+// HasOpenRepair checks one resource, including acknowledged but unresolved alerts.
+// Convert emits three deduplicated alert types. A fourth item means that the
+// bounded page could hide another alert and cannot authorize deletion.
+func (r *Repository) HasOpenRepair(ctx context.Context, resourceType string, resourceID uint64) (bool, error) {
+	if r.client == nil {
+		return false, fmt.Errorf("system client is required")
+	}
+	if resourceID == 0 || (resourceType != "recording" && resourceType != "replay") {
+		return false, fmt.Errorf("invalid media resource for repair query")
+	}
+	const limit = 4
+	resolved, source := false, sourceService
+	response, err := r.client.ListSystemAlerts(ctx, &systempb.ListSystemAlertsRequest{
+		Context: &commonpb.RequestContext{
+			CorrelationId: appshared.CorrelationIDFromContext(ctx),
+			SourceService: sourceService,
+		},
+		Source: &source, ResourceType: &resourceType, ResourceId: &resourceID,
+		Resolved: &resolved, Limit: limit,
+	})
+	if err != nil {
+		return false, mapGRPCError(err)
+	}
+	if response == nil {
+		return false, fmt.Errorf("missing repair alert response")
+	}
+	for _, alert := range response.GetItems() {
+		if alert == nil || alert.GetSource() != sourceService || alert.GetResourceType() != resourceType ||
+			alert.GetResourceId() != resourceID || alert.GetResolved() {
+			return false, fmt.Errorf("inconsistent repair alert response")
+		}
+		if alert.GetTitle() == systemrepo.RepairAlertTitle &&
+			(alert.GetAlertType() == systemrepo.AlertMediaMissing || alert.GetAlertType() == systemrepo.AlertStorageWarning) {
+			return true, nil
+		}
+	}
+	if len(response.GetItems()) >= limit {
+		return false, fmt.Errorf("incomplete repair alert response")
+	}
+	return false, nil
 }
 
 func toProtoSeverity(value systemrepo.AlertSeverity) systempb.SystemAlertSeverity {

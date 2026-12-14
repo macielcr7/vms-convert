@@ -20,6 +20,7 @@ const (
 
 	retryCountHeader         = "vms-convert-retry-count"
 	failureReasonHeader      = "vms-convert-failure-reason"
+	failureClassHeader       = "vms-convert-failure-class"
 	originalRoutingKeyHeader = "vms-convert-original-routing-key"
 )
 
@@ -122,16 +123,25 @@ func (w *Worker) settleDelivery(ctx context.Context, session consumerSession, de
 	return settleCtx.Err()
 }
 
-func (w *Worker) deadLetter(ctx context.Context, session consumerSession, delivery amqp.Delivery, mediaType conversionjob.MediaType, retries int64, reason string, cause error, start time.Time) error {
+func (w *Worker) deadLetter(ctx context.Context, session consumerSession, delivery amqp.Delivery, job conversionjob.Job, retries int64, reason string, cause error, start time.Time) error {
+	class := failureClass(reason, cause)
 	msg := replacementMessage(delivery, retries)
 	msg.Headers[failureReasonHeader] = reason
+	msg.Headers[failureClassHeader] = class
 	msg.Headers[originalRoutingKeyHeader] = delivery.RoutingKey
 	if err := w.settleDelivery(ctx, session, delivery, &publication{routingKey: deadLetterQueue, message: msg}); err != nil {
 		return err
 	}
+	logger := w.logger
+	mediaType := job.MediaType
+	if mediaType == "" {
+		mediaType = "unknown"
+	} else {
+		logger = logger.With("job_id", job.JobID, "media_id", job.MediaID)
+	}
 	w.recordJob(mediaType, "dead_lettered", time.Since(start))
-	w.logger.Warn("conversion job sent to dead-letter queue",
-		"routing_key", delivery.RoutingKey, "media_type", mediaType, "reason", reason, "broker_retries", retries, "err", cause)
+	logger.Warn("conversion job sent to dead-letter queue",
+		"routing_key", delivery.RoutingKey, "media_type", mediaType, "reason", reason, "broker_retries", retries, "failure_class", class)
 	return nil
 }
 

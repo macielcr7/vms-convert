@@ -3,6 +3,7 @@ package grpcdb
 import (
 	"context"
 	"fmt"
+	"math"
 	"path"
 	"strings"
 	"time"
@@ -242,6 +243,8 @@ func mapRecording(in *mediapb.Recording) mediarepo.Record {
 		MediaType:            conversionjob.MediaTypeRecording,
 		MediaID:              in.GetId(),
 		CaptureCompleted:     in.GetStatus() == commonpb.RecordingStatus_RECORDING_STATUS_COMPLETED,
+		RecordingWindow:      recordingWindow(in),
+		CaptureDuration:      captureDuration(in),
 		SourceFilePath:       strings.TrimSpace(in.GetFilePath()),
 		TargetFilePath:       strings.TrimSpace(in.GetMp4FilePath()),
 		ConversionStatus:     mapConversionStatus(in.GetConversionStatus()),
@@ -249,6 +252,33 @@ func mapRecording(in *mediapb.Recording) mediarepo.Record {
 		ConversionStartedAt:  optionalTime(in.GetConversionStartedAt()),
 		OriginalDeleted:      in.GetOriginalDeleted(),
 	}
+}
+
+func captureDuration(in *mediapb.Recording) time.Duration {
+	ms := in.GetCapturedDurationMs()
+	if in.GetStatus() != commonpb.RecordingStatus_RECORDING_STATUS_COMPLETED || ms > math.MaxInt64/uint64(time.Millisecond) {
+		return 0
+	}
+	return time.Duration(ms) * time.Millisecond
+}
+
+// Keep the requested window as an independent guard against a truncated capture.
+// Only a completed recording with consistent timing can use it as a reference.
+func recordingWindow(in *mediapb.Recording) time.Duration {
+	start, end := in.GetStartTime(), in.GetEndTime()
+	if in.GetStatus() != commonpb.RecordingStatus_RECORDING_STATUS_COMPLETED ||
+		!start.IsValid() || !end.IsValid() || start.AsTime().IsZero() {
+		return 0
+	}
+	window := end.AsTime().Sub(start.AsTime())
+	if window <= 0 {
+		return 0
+	}
+	// Legacy rows can omit duration_seconds. Allow timestamps rounded to seconds.
+	if duration := time.Duration(in.GetDurationSeconds()) * time.Second; duration > 0 && (duration-window).Abs() > time.Second {
+		return 0
+	}
+	return window
 }
 
 func mapReplaySession(in *mediapb.ReplaySession) mediarepo.Record {

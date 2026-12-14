@@ -6,6 +6,7 @@ import (
 	"math"
 	"path"
 	"strings"
+	"time"
 )
 
 var (
@@ -15,6 +16,8 @@ var (
 	ErrInvalidFileSize = errors.New("invalid file size")
 	// ErrInvalidDuration indicates an invalid generated duration.
 	ErrInvalidDuration = errors.New("invalid duration")
+	// ErrRecordingDurationMismatch requires manual review before discarding the source.
+	ErrRecordingDurationMismatch = errors.New("recording duration mismatch")
 )
 
 // Result represents the terminal output of a successful remux.
@@ -54,6 +57,21 @@ func (r Result) Validate() error {
 	}
 	if r.DurationSeconds <= 0 || math.IsNaN(r.DurationSeconds) || math.IsInf(r.DurationSeconds, 0) {
 		return ErrInvalidDuration
+	}
+	return nil
+}
+
+// CheckRecordingWindow compares an inspected MP4 with the recording window.
+// Allow two seconds for short clips and 10% for longer captures.
+func (r Result) CheckRecordingWindow(window time.Duration) error {
+	if window <= 0 {
+		return nil
+	}
+	expected := window.Seconds()
+	tolerance := math.Max(2, expected/10)
+	if r.DurationSeconds < expected-tolerance || r.DurationSeconds > expected+tolerance {
+		return fmt.Errorf("%w: MP4 %.3fs, recording window %.3fs, tolerance %.3fs",
+			ErrRecordingDurationMismatch, r.DurationSeconds, expected, tolerance)
 	}
 	return nil
 }

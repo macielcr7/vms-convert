@@ -45,6 +45,9 @@ func TestMapGRPCError(t *testing.T) {
 				if got == nil || got.Error() != tc.msg {
 					t.Fatalf("got=%v want=%q", got, tc.msg)
 				}
+				if status.Code(got) != status.Code(tc.err) || status.Convert(got).Message() != tc.msg {
+					t.Fatalf("unexpected mapped status: %v", status.Convert(got))
+				}
 			default:
 				if got != nil {
 					t.Fatalf("got=%v want=nil", got)

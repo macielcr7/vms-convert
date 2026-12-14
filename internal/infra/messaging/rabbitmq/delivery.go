@@ -46,11 +46,11 @@ func (w *Worker) handleDelivery(ctx context.Context, session consumerSession, de
 
 	job, err := decodeJob(delivery.Body)
 	if err != nil {
-		return w.deadLetter(ctx, session, delivery, "unknown", 0, "invalid_payload", err, start)
+		return w.deadLetter(ctx, session, delivery, job, 0, "invalid_payload", err, start)
 	}
 	retries, err := deliveryRetryCount(delivery.Headers)
 	if err != nil {
-		return w.deadLetter(ctx, session, delivery, job.MediaType, 0, "invalid_retry_count", err, start)
+		return w.deadLetter(ctx, session, delivery, job, 0, "invalid_retry_count", err, start)
 	}
 	if observer, ok := w.observer.(deliveryObserver); ok {
 		if age := start.Sub(job.RequestedAt); age >= 0 {
@@ -103,10 +103,10 @@ func (w *Worker) handleDelivery(ctx context.Context, session consumerSession, de
 	span.RecordError(cause)
 	span.SetStatus(otelcodes.Error, cause.Error())
 	if usecaseconversion.IsPermanentDeliveryError(cause) {
-		return w.deadLetter(ctx, session, delivery, job.MediaType, retries, "permanent_error", cause, start)
+		return w.deadLetter(ctx, session, delivery, job, retries, "permanent_error", cause, start)
 	}
 	if retries >= int64(w.brokerRetryMax) {
-		return w.deadLetter(ctx, session, delivery, job.MediaType, retries, "retry_exhausted", cause, start)
+		return w.deadLetter(ctx, session, delivery, job, retries, "retry_exhausted", cause, start)
 	}
 
 	msg := retryPublication(delivery, job.MediaType, retries+1, w.brokerRetryDelay)

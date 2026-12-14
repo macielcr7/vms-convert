@@ -4,7 +4,33 @@ import (
 	"errors"
 	"math"
 	"testing"
+	"time"
 )
+
+func TestCheckRecordingWindow(t *testing.T) {
+	for _, tt := range []struct {
+		seconds  int
+		mp4      float64
+		mismatch bool
+	}{
+		{0, 9.04, false},
+		{15, 9.04, true},
+		{15, 15.48, false},
+		{15, 13, false},
+		{15, 17, false},
+		{15, 17.001, true},
+		{21, 23.1, false},
+		{60, 54, false},
+		{60, 66, false},
+		{60, 53.999, true},
+		{60, 66.001, true},
+	} {
+		err := (Result{DurationSeconds: tt.mp4}).CheckRecordingWindow(time.Duration(tt.seconds) * time.Second)
+		if errors.Is(err, ErrRecordingDurationMismatch) != tt.mismatch || (!tt.mismatch && err != nil) {
+			t.Errorf("window=%ds MP4=%fs: err=%v, want mismatch=%v", tt.seconds, tt.mp4, err, tt.mismatch)
+		}
+	}
+}
 
 func TestNew(t *testing.T) {
 	result, err := New("recordings/2026/03/07/recording_10.mp4", 1024, 30.5)

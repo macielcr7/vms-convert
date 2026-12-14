@@ -101,7 +101,11 @@ func TestHandleDelivery_AcksHandledOutcome(t *testing.T) {
 }
 
 func TestHandleDelivery_DeadLettersPoison(t *testing.T) {
-	for _, reason := range []string{"invalid_payload", "invalid_retry_count", "permanent_error"} {
+	for reason, wantClass := range map[string]string{
+		"invalid_payload":     "invalid_payload",
+		"invalid_retry_count": "invalid_retry_count",
+		"permanent_error":     "source_path_mismatch",
+	} {
 		t.Run(reason, func(t *testing.T) {
 			calls := 0
 			processor := fakeProcessor{
@@ -128,7 +132,8 @@ func TestHandleDelivery_DeadLettersPoison(t *testing.T) {
 					t.Fatal("original acknowledged before dead-letter publication was confirmed")
 				}
 				if msg.routingKey != deadLetterQueue || msg.exchange != "" || msg.message.Expiration != "" ||
-					msg.message.Headers[failureReasonHeader] != reason || msg.message.DeliveryMode != amqp.Persistent ||
+					msg.message.Headers[failureReasonHeader] != reason || msg.message.Headers[failureClassHeader] != wantClass ||
+					msg.message.DeliveryMode != amqp.Persistent ||
 					msg.message.Headers[originalRoutingKeyHeader] != delivery.RoutingKey || !bytes.Equal(msg.message.Body, delivery.Body) {
 					t.Fatalf("unexpected dead letter: %+v", msg)
 				}

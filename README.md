@@ -1,10 +1,10 @@
 # vms-convert
 
-Worker em Go que consome tarefas no RabbitMQ e reempacota gravações e replays em MP4 com FFmpeg. O worker consulta o Database via gRPC, verifica se a captura terminou e registra o caminho e os metadados do arquivo convertido. Os contratos vêm de [vms-proto-go v0.2.0](https://github.com/macielcr7/vms-proto-go/tree/v0.2.0).
+Worker em Go que consome tarefas no RabbitMQ e reempacota gravações e replays em MP4 com FFmpeg. O worker consulta o Database via gRPC, verifica se a captura terminou e registra o caminho e os metadados do arquivo convertido. Os contratos vêm de [vms-proto-go v0.3.0](https://github.com/macielcr7/vms-proto-go/tree/v0.3.0).
 
 ## Execução local
 
-Requer Docker com Compose. O ambiente local inclui RabbitMQ, MySQL e o [vms-database v0.2.0](https://github.com/macielcr7/vms-database/tree/v0.2.0) com suas migrations. Aplique as migrations do Database antes de iniciar o worker atualizado.
+Requer Docker com Compose. O ambiente local inclui RabbitMQ, MySQL e o [vms-database v0.3.0](https://github.com/macielcr7/vms-database/tree/v0.3.0) com suas migrations. Aplique as migrations do Database antes de iniciar o worker atualizado.
 
 1. Copie o [arquivo de exemplo](.env.example) para `.env`.
 2. Defina as senhas do MySQL e do RabbitMQ e preencha `MYSQL_DSN`, `MIGRATION_DATABASE_URL` e `RABBITMQ_URL` com as credenciais correspondentes.

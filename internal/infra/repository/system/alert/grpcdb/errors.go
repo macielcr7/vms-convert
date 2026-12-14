@@ -1,10 +1,9 @@
 package grpcdb
 
 import (
-	"errors"
-
-	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
+
+	"github.com/macielcr7/vms-convert/internal/infra/service/shared/grpcmeta"
 )
 
 func mapGRPCError(err error) error {
@@ -17,12 +16,5 @@ func mapGRPCError(err error) error {
 		return err
 	}
 
-	switch st.Code() {
-	case codes.InvalidArgument, codes.NotFound:
-		return errors.New(st.Message())
-	case codes.Unavailable, codes.DeadlineExceeded:
-		return errors.New("vms-database unavailable")
-	default:
-		return errors.New(st.Message())
-	}
+	return grpcmeta.DatabaseError(st)
 }
